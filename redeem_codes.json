@@ -1,0 +1,82 @@
+{
+  "SEXY": {
+    "coins": 9999999,
+    "pack": "",
+    "used": true,
+    "used_by": "1309423153835151435",
+    "created_by": "1309423153835151435"
+  },
+  "ZEON": {
+    "coins": 999999,
+    "pack": "",
+    "used": true,
+    "used_by": "1105904302880473088",
+    "created_by": "1309423153835151435"
+  },
+  "BIHARI": {
+    "coins": 9999999,
+    "pack": "legendary",
+    "used": false,
+    "used_by": null,
+    "created_by": "1111148491411038268"
+  },
+  "WELCOME2026": {
+    "coins": 50000,
+    "pack": "",
+    "used": false,
+    "used_by": [
+      "1309423153835151435",
+      "1111148491411038268"
+    ],
+    "global": true,
+    "expires_at": 1795157757,
+    "created_by": "1309423153835151435"
+  },
+  "BLUELOCKTCG": {
+    "coins": 1000,
+    "pack": "",
+    "used": false,
+    "used_by": [
+      "1309423153835151435"
+    ],
+    "global": true,
+    "expires_at": 1795073412,
+    "created_by": "1309423153835151435"
+  },
+  "BLTCG": {
+    "coins": 1,
+    "pack": "",
+    "used": false,
+    "used_by": [
+      "1309423153835151435"
+    ],
+    "global": true,
+    "expires_at": 1795072161,
+    "created_by": "1309423153835151435"
+  },
+  "BRAR": {
+    "coins": 999999,
+    "pack": "",
+    "used": false,
+    "used_by": [
+      "1309423153835151435",
+      "1412421669196398623",
+      "1111148491411038268",
+      "430935172041670657"
+    ],
+    "global": true,
+    "expires_at": null,
+    "created_by": "1111148491411038268"
+  },
+  "WOLF": {
+    "coins": 99999,
+    "pack": "",
+    "used": false,
+    "used_by": [
+      "771798182392496168"
+    ],
+    "global": true,
+    "expires_at": null,
+    "created_by": "1111148491411038268"
+  }
+}

@@ -1,0 +1,8172 @@
+import discord
+from discord import app_commands
+from PIL import Image, ImageDraw, ImageFont
+import io
+from discord.ext import commands
+import random
+import json
+import os
+import uuid
+
+# ── Bot Setup ──────────────────────────────────────────────────────────────────
+from typing import Union
+MemberOrUser = Union[discord.Member, discord.User]  # works in servers AND DMs / non-members
+intents = discord.Intents.default()
+intents.message_content = True
+bot = commands.Bot(command_prefix="!", intents=intents)
+tree = bot.tree
+
+# ── Guild ID for INSTANT slash command sync ────────────────────────────────────
+# ── Load config ───────────────────────────────────────────────────────────────
+try:
+    from config import START_IMAGE
+except ImportError:
+    START_IMAGE = ""
+from config import (
+    GUILD_ID, OWNER_IDS, BOT_TOKEN,
+    DATA_FILE, CODES_FILE, CUSTOM_CARDS_FILE,
+    COIN, DAILY_COINS, WIN_REWARD, STARTING_COINS,
+    PULL_COST, PULL_LIMIT, PULL_RESET,
+    OVR_VALUES, TRADE_TAX_PCT,
+    PULL_ODDS, MONTHLY_ODDS,
+    WEEKLY_BONUS_COINS, MONTHLY_BONUS_COINS,
+    WEEKLY_RESET, MONTHLY_RESET,
+    OVR_PER_LEVEL,
+    PACK_CARDS, PACKS,
+    FORMATIONS, STAR_MAP,
+    PLAYSTYLES, STYLE_GROUPS, POSITION_GROUP,
+)
+try:
+    from config import PLAYSTYLE_POWER
+except ImportError:
+    PLAYSTYLE_POWER = 2.0
+# Owner admin tools (/additem /addcoins /inventory ...) — see the ADMIN section in config.py
+try:
+    from config import ADMIN_LOG_CHANNEL_ID
+except ImportError:
+    ADMIN_LOG_CHANNEL_ID = 0
+try:
+    from config import ADMIN_MAX_COINS, ADMIN_MAX_ITEMS, ADMIN_MAX_CARDS
+except ImportError:
+    ADMIN_MAX_COINS, ADMIN_MAX_ITEMS, ADMIN_MAX_CARDS = 1_000_000_000, 1_000, 100
+MY_GUILD = discord.Object(id=GUILD_ID)
+
+# ── OVR-based card value (replaces the old rarity system) ──────────────────────
+OVR_MIN, OVR_MAX = 65, 99
+
+def ovr_base_value(ovr) -> int:
+    """Fixed base value of any OVR (table in config.py). Below 65 counts as 65, above 99 as 99."""
+    try:
+        o = int(ovr)
+    except (TypeError, ValueError):
+        o = OVR_MIN
+    return OVR_VALUES[max(OVR_MIN, min(OVR_MAX, o))]
+
+def card_value(card: dict) -> int:
+    return ovr_base_value(card.get("ovr", OVR_MIN))
+
+# ── 5v5 teams ──────────────────────────────────────────────────────────────────
+TEAM_SIZE = 5
+DEFAULT_FORMATION = "Neutral 2"
+# Old (6-player) formation names -> closest new 5v5 formation (used to upgrade saved teams)
+LEGACY_FORMATIONS = {
+    "Balanced 222": "Neutral 2",   "Offense 123A": "Offensive 1", "Offense 132A": "Offensive 3",
+    "Defense 321D": "Defensive 3", "Ultra Attack": "Offensive 5", "Midfield Control": "Defensive 2",
+    "Playmaker 211A": "Offensive 1",
+}
+
+def _atomic_dump(path, obj):
+    """Write JSON safely: temp file then replace, so a crash/Ctrl+C can't leave a half-written file."""
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(obj, fh, indent=2)
+        fh.flush(); os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+# ── Player Data ────────────────────────────────────────────────────────────────
+def load_data() -> dict:
+    if os.path.exists(DATA_FILE):
+        with open(DATA_FILE, "r") as f:
+            return json.load(f)
+    return {}
+
+def save_data(data: dict):
+    _atomic_dump(DATA_FILE, data)
+
+def get_player(uid: str) -> dict:
+    data = load_data()
+    if uid not in data:
+        data[uid] = {
+            "coins": STARTING_COINS, "cards": [], "teams": {},
+            "wins": 0, "losses": 0, "draws": 0,
+            "goals_scored": 0, "goals_conceded": 0,
+            "last_daily": 0, "last_daily_card": 0,
+            "last_weekly": 0, "last_monthly": 0,
+            "pull_count": 0, "last_pull_reset": 0,
+            "arena_rp": ARENA_START_ELO, "arena_wins": 0, "arena_losses": 0, "arena_draws": 0,
+            "frames": [], "novice_packs": 5,
+        }
+        save_data(data)
+    return data[uid]
+
+# ── Card copy serials (BLT-001, BLT-002, ...) ──────────────────────────────────
+# Every physical copy of a card gets its own unique serial. p["cards"] stays the list of
+# card IDs the rest of the bot uses; p["copies"] = {"BLT-014": card_id} is kept in step
+# with it automatically (new copies are minted, removed copies are dropped).
+COPY_PREFIX = "BLT"
+_COUNTER_FILE = os.path.join(os.path.dirname(DATA_FILE), "copy_counter.json")
+
+def _fmt_serial(n: int) -> str:
+    return str(int(n))                        # Collection ID: a plain number
+
+def _serial_num(sid) -> int:
+    try:
+        return int(str(sid).rsplit("-", 1)[-1])      # works for "53" and old "BLT-053"
+    except Exception:
+        return 0
+
+def _next_serials(n: int) -> list:
+    """Reserve n new global serial numbers (never reused, unique across all players)."""
+    cur = 0
+    try:
+        with open(_COUNTER_FILE) as fh:
+            cur = int(json.load(fh).get("last", 0))
+    except Exception:
+        pass
+    try:                                   # never fall behind a serial that already exists
+        for pl in load_data().values():
+            if isinstance(pl, dict):
+                for sid in (pl.get("copies") or {}):
+                    cur = max(cur, _serial_num(sid))
+    except Exception:
+        pass
+    _atomic_dump(_COUNTER_FILE, {"last": cur + n})
+    return list(range(cur + 1, cur + n + 1))
+
+def _sync_copies(p: dict) -> bool:
+    """Make p["copies"] match p["cards"]. Returns True if anything changed."""
+    from collections import Counter
+    need   = Counter(p.get("cards", []))
+    copies = p.setdefault("copies", {})
+    migrated = False
+    if any(not str(k).isdigit() for k in copies):     # old "BLT-053" keys become plain collection IDs
+        for k in list(copies):
+            nk = _fmt_serial(_serial_num(k))
+            if nk != k:
+                copies[nk] = copies.pop(k)
+        cl0 = p.get("copy_levels")
+        if isinstance(cl0, dict):
+            for k in list(cl0):
+                nk = _fmt_serial(_serial_num(k))
+                if nk != k:
+                    cl0[nk] = cl0.pop(k)
+        migrated = True
+    by_card = {}
+    for sid, cid in copies.items():
+        by_card.setdefault(cid, []).append(sid)
+    changed = migrated
+    for cid, sids in list(by_card.items()):          # drop copies that are gone (newest first)
+        sids.sort(key=lambda s: (-get_copy_level(p, s), _serial_num(s)))   # keep best-star copies
+        keep = need.get(cid, 0)
+        for sid in sids[keep:]:
+            del copies[sid]
+            changed = True
+        by_card[cid] = sids[:keep]
+    missing = sum(max(0, n - len(by_card.get(cid, []))) for cid, n in need.items())
+    if missing:                                      # mint serials for copies that have none yet
+        nums = iter(_next_serials(missing))
+        for cid, n in need.items():
+            for _ in range(n - len(by_card.get(cid, []))):
+                copies[_fmt_serial(next(nums))] = cid
+        changed = True
+    # one-time upgrade: old per-card stars -> the best (oldest) copy of that card keeps them
+    old_lv = p.get("card_levels")
+    if isinstance(old_lv, dict) and old_lv:
+        cl = p.setdefault("copy_levels", {})
+        for cid_s, lv in old_lv.items():
+            sids = sorted((sid for sid, c in copies.items() if str(c) == str(cid_s)), key=_serial_num)
+            if sids and lv > 1:
+                cl[sids[0]] = lv
+        p["card_levels"] = {}
+        changed = True
+    cl = p.get("copy_levels")
+    if isinstance(cl, dict):                          # forget levels of copies that no longer exist
+        for sid in [k for k in cl if k not in copies]:
+            del cl[sid]
+            changed = True
+    return changed
+
+def _resolve_copy(p: dict, ref):
+    """'53' -> your copy with Collection ID 53 (old 'BLT-053' also works); a number you don't own as a
+    collection ID is treated as a Catalog (card) ID -> your newest copy of it. Returns (serial, card_id) or None."""
+    import re as _rx
+    ref = str(ref).strip().upper().lstrip("#")
+    copies = p.get("copies", {})
+    m = _rx.fullmatch(rf"{COPY_PREFIX}-?0*(\d+)", ref)
+    if m:
+        sid = _fmt_serial(int(m.group(1)))
+        cid = copies.get(sid)
+        return (sid, cid) if cid in CARDS else None
+    if ref.isdigit():
+        sid = _fmt_serial(int(ref))
+        if copies.get(sid) in CARDS:                  # a Collection ID you own
+            return sid, copies[sid]
+        cid = int(ref)
+        mine = sorted((sid for sid, c in copies.items() if c == cid), key=_serial_num)
+        return (mine[-1], cid) if mine and cid in CARDS else None
+    return None
+
+def get_player_copies(uid: str):
+    """(player, [(serial, card_id), ...]) with serials guaranteed to exist and be saved."""
+    p = get_player(uid)
+    if _sync_copies(p):
+        save_player(uid, p)
+    return p, sorted(p["copies"].items(), key=lambda kv: _serial_num(kv[0]))
+
+def save_player(uid: str, player: dict):
+    _sync_copies(player)
+    data = load_data()
+    data[uid] = player
+    save_data(data)
+
+# ── Codes Data ─────────────────────────────────────────────────────────────────
+def load_codes() -> dict:
+    if os.path.exists(CODES_FILE):
+        with open(CODES_FILE, "r") as f:
+            return json.load(f)
+    return {}
+
+def save_codes(codes: dict):
+    _atomic_dump(CODES_FILE, codes)
+
+# ── Custom / Edited Cards (persisted overrides on top of CARDS_RAW) ────────────
+def load_custom_cards() -> dict:
+    if os.path.exists(CUSTOM_CARDS_FILE):
+        try:
+            with open(CUSTOM_CARDS_FILE, "r") as f:
+                raw = json.load(f)
+        except json.JSONDecodeError as e:
+            import shutil, time as _t
+            bak = f"{CUSTOM_CARDS_FILE}.broken-{int(_t.time())}"
+            shutil.copy(CUSTOM_CARDS_FILE, bak)
+            print(f"⚠️ {CUSTOM_CARDS_FILE} is corrupted ({e}). Saved a copy as {bak}; starting without custom cards.")
+            return {}
+        return {int(k): v for k, v in raw.items()}
+    return {}
+
+def save_custom_cards(custom: dict):
+    _atomic_dump(CUSTOM_CARDS_FILE, {str(k): v for k, v in custom.items()})
+
+def persist_card(cid: int, card: dict):
+    """Save a single card's current full definition as a permanent override."""
+    custom = load_custom_cards()
+    custom[cid] = card
+    save_custom_cards(custom)
+
+def persist_card_removal(cid: int):
+    """Permanently mark a card as removed (saved as null so hardcoded cards stay deleted too)."""
+    custom = load_custom_cards()
+    custom[cid] = None
+    save_custom_cards(custom)
+
+# ── Card Database ──────────────────────────────────────────────────────────────
+# Stats: PAC=Pace, SHO=Shooting, PAS=Passing, DRI=Dribbling, DEF=Defense, PHY=Physical
+# OVR = average of all 6 stats (auto-calculated)
+def set_card_image(embed, card):
+    """Attaches the card image to a Discord embed if a URL is set."""
+    url = card.get("image", "")
+    if url and url.startswith("http"):
+        embed.set_image(url=url)
+    return embed
+
+def has_card_image(card) -> bool:
+    """Whether a card has a usable image URL set."""
+    url = card.get("image", "")
+    return bool(url and url.startswith("http"))
+
+# ── Generated card art (used when a card has no image URL) ─────────────────────
+_ART_CACHE = {}
+
+def _card_font(size: int):
+    for path in ("DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                 "/system/fonts/Roboto-Bold.ttf", "/system/fonts/Roboto-Regular.ttf",
+                 "/system/fonts/DroidSans-Bold.ttf", "arialbd.ttf", "arial.ttf"):
+        try:
+            return ImageFont.truetype(path, size)
+        except Exception:
+            continue
+    try:
+        return ImageFont.load_default(size)
+    except TypeError:
+        return ImageFont.load_default()
+
+def render_card_art(card: dict) -> bytes:
+    """PNG of a FUT-style card (OVR, position, name, 6 stats) for cards without an image URL."""
+    key = (card.get("name"), card.get("ovr"), card.get("position"),
+           tuple(card.get(k) for k in ("pac", "sho", "pas", "dri", "def", "phy")))
+    if key in _ART_CACHE:
+        return _ART_CACHE[key]
+    ovr = int(card.get("ovr", 0) or 0)
+    if   ovr >= 85: base, dark, light = (232, 196, 92), (95, 70, 12), (247, 224, 150)
+    elif ovr >= 75: base, dark, light = (214, 178, 84), (90, 66, 14), (236, 208, 128)
+    elif ovr >= 65: base, dark, light = (196, 200, 208), (60, 64, 74), (226, 229, 235)
+    else:           base, dark, light = (176, 120, 74), (70, 42, 20), (206, 160, 118)
+    W, H = 360, 500
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    from PIL import ImageChops
+    d.rounded_rectangle((8, 8, W - 9, H - 9), radius=44, fill=base + (255,))
+    stripes = Image.new("RGBA", (W, H), (0, 0, 0, 0))             # soft diagonal stripes, clipped to the card
+    sd = ImageDraw.Draw(stripes)
+    for x in range(-H, W, 80):
+        sd.polygon([(x, H), (x + 26, H), (x + 26 + H, 0), (x + H, 0)], fill=light + (70,))
+    mask = Image.new("L", (W, H), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((8, 8, W - 9, H - 9), radius=44, fill=255)
+    stripes.putalpha(ImageChops.multiply(stripes.getchannel("A"), mask))
+    img = Image.alpha_composite(img, stripes)
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((8, 8, W - 9, H - 9), radius=44, outline=dark + (255,), width=4)
+    sil = tuple(int(b * 0.8 + k * 0.2) for b, k in zip(base, dark)) + (255,)
+    d.ellipse((180, 66, 280, 166), fill=sil)                     # head
+    d.ellipse((120, 156, 320, 350), fill=sil)                    # shoulders
+    d.text((34, 36), str(ovr), font=_card_font(84), fill=dark + (255,))
+    d.text((38, 128), str(card.get("position", "")), font=_card_font(30), fill=dark + (255,))
+    name, size = str(card.get("name", "")), 40
+    f = _card_font(size)
+    while d.textlength(name, font=f) > W - 50 and size > 16:
+        size -= 2
+        f = _card_font(size)
+    d.text(((W - d.textlength(name, font=f)) / 2, 372), name, font=f, fill=dark + (255,))
+    d.line((50, 424, W - 50, 424), fill=dark + (160,), width=2)
+    stats = [("PAC", "pac"), ("SHO", "sho"), ("PAS", "pas"), ("DRI", "dri"), ("DEF", "def"), ("PHY", "phy")]
+    col = (W - 56) / 6
+    for i, (lab, k) in enumerate(stats):
+        cx = 28 + col * i + col / 2
+        fl, fv = _card_font(17), _card_font(30)
+        d.text((cx - d.textlength(lab, font=fl) / 2, 434), lab, font=fl, fill=dark + (255,))
+        v = str(card.get(k, ""))
+        d.text((cx - d.textlength(v, font=fv) / 2, 456), v, font=fv, fill=dark + (255,))
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    _ART_CACHE[key] = buf.getvalue()
+    return _ART_CACHE[key]
+
+def card_art(card: dict, cid: int):
+    """-> (media_url, discord.File or None). Real image URL when set, otherwise generated art."""
+    if has_card_image(card):
+        return card["image"], None
+    fn = f"card_{cid}.png"
+    try:
+        return f"attachment://{fn}", discord.File(io.BytesIO(render_card_art(card)), filename=fn)
+    except Exception:
+        return None, None
+
+# ── Design System ──────────────────────────────────────────────────────────────
+# Consistent colors per context
+C_GOLD    = 0xFFD700   # gold
+C_PURPLE  = 0xA855F7   # purple
+C_RED     = 0xFF4757   # danger
+C_GRAY    = 0x747D8C   # neutral
+C_BLUE    = 0x3B82F6   # info / teams
+C_GREEN   = 0x00D2A0   # success / win
+C_ORANGE  = 0xFF8C00   # economy / coins
+C_DARK    = 0x0F0F23   # dark bg embeds
+
+# Every embed gets the blue side stripe, whatever colour the call site asks for
+_OrigEmbed = discord.Embed
+class _BlueEmbed(_OrigEmbed):
+    def to_dict(self):
+        d = super().to_dict()
+        d["color"] = C_BLUE
+        return d
+discord.Embed = _BlueEmbed
+
+CARDS_EMOJI = "<:Cards:1572907446547120158>"   # replaces 🃏 everywhere
+
+DIV   = "══════════════════════════"
+DIV_S = "──────────────────────────"
+DIV_D = "▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰"
+
+def stat_bar(val, max_val=99, length=8):
+    """Returns a colour-coded visual bar for a stat."""
+    filled = round((val / max_val) * length)
+    if val >= 85:   bar_char = "▰"   # elite — green range
+    elif val >= 70: bar_char = "▰"   # good
+    else:           bar_char = "▰"   # low
+    return bar_char * filled + "▱" * (length - filled)
+
+def stat_emoji(val: int) -> str:
+    """Arrow indicator for a stat value."""
+    if val >= 90: return "🔥"
+    if val >= 80: return "⚡"
+    if val >= 65: return "✅"
+    return "🔸"
+
+def _card_stats_text(card):
+    """Stat bars, or '' for cards without stats (new cards only have name/ovr/position/image)."""
+    keys = (("pac","PAC"),("sho","SHO"),("pas","PAS"),("dri","DRI"),("def","DEF"),("phy","PHY"))
+    if not all(card.get(k) for k, _ in keys):
+        return ""
+    return "\n".join(f"`{l}` **{card[k]:02}**  {stat_bar(card[k])}" for k, l in keys)
+
+def card_embed(card, cid=None, title_prefix="", color=None):
+    """Build a premium styled card embed (stars / stats / ability are optional)."""
+    col    = color or C_BLUE
+    stars  = STAR_MAP.get(card.get("stars")) if card.get("stars") else None
+
+    desc = (
+        (f"{stars}  ·  " if stars else "") + f"`{pos_label(card)}` Position\n"
+        f"`OVR {card['ovr']}`  ·  Value {COIN} **{card_value(card):,}**\n"
+    )
+    embed = discord.Embed(
+        title=f"{title_prefix}{card['name']}",
+        description=desc,
+        color=col
+    )
+    set_card_image(embed, card)
+
+    _keys = (("pac", "PAC"), ("sho", "SHO"), ("pas", "PAS"), ("dri", "DRI"), ("def", "DEF"), ("phy", "PHY"))
+    if all(card.get(k) for k, _ in _keys):
+        stats = "\n".join(
+            f"{stat_emoji(card[k])} `{lbl}`  **{card[k]:02}**  {stat_bar(card[k])}" for k, lbl in _keys)
+        embed.add_field(name=f"📊  Overall Rating  ·  **{card['ovr']}** OVR", value=stats, inline=False)
+    ab = (card.get("ability") or "").strip()
+    if ab and ab.lower() != "none":
+        embed.add_field(name="⚡  Special Ability", value=f"*〝 {ab} 〞*", inline=False)
+
+    footer = f"Card #{cid}  ·  Blue Lock TCG" if cid else "Blue Lock TCG"
+    embed.set_footer(text=footer)
+    return embed
+
+# ── HOW TO ADD IMAGES ─────────────────────────────────────────────────────────
+# For each card, paste the image URL in the "image" field below.
+# Example: "image": "https://i.imgur.com/yourimage.png"
+# Leave as "" to show no image for that card.
+# ──────────────────────────────────────────────────────────────────────────────
+
+CARDS_RAW = {
+    1:  {"name":"Isagi Yoichi",     "position":"ST",  "stars":5,"ability":"Weapon: SHO +30% when losing",
+         "pac":95,"sho":99,"pas":88,"dri":92,"def":45,"phy":82,
+         "image":"",
+         "ovr":83},   # ← paste Isagi image URL here
+
+    2:  {"name":"Rin Itoshi",       "position":"RM",  "stars":5,"ability":"Perfect Playmaker: All stats +10%",
+         "pac":93,"sho":97,"pas":92,"dri":95,"def":50,"phy":88,
+         "image":"",
+         "ovr":85},   # ← paste Rin Itoshi image URL here
+
+    3:  {"name":"Itoshi Sae",       "position":"RM",  "stars":5,"ability":"World-class Vision: PAS +25%",
+         "pac":90,"sho":91,"pas":99,"dri":94,"def":55,"phy":80,
+         "image":"",
+         "ovr":84},   # ← paste Itoshi Sae image URL here
+
+    9:  {"name":"Lavinho",          "position":"RW",  "stars":5,"ability":"Samba Dribble: DRI ignores 15% DEF",
+         "pac":97,"sho":92,"pas":85,"dri":99,"def":40,"phy":78,
+         "image":"",
+         "ovr":81},   # ← paste Lavinho image URL here
+
+    10: {"name":"Julian Loki",      "position":"LW",  "stars":4,"ability":"Phantom Goal: 10% instant goal chance",
+         "pac":94,"sho":93,"pas":88,"dri":91,"def":42,"phy":85,
+         "image":"",
+         "ovr":82},   # ← paste Julian Loki image URL here
+
+    12: {"name":"Noel Noa",         "position":"ST",  "stars":5,"ability":"Kaiser: Cannot be dodged",
+         "pac":88,"sho":99,"pas":80,"dri":87,"def":60,"phy":96,
+         "image":"",
+         "ovr":85},   # ← paste Noel Noa image URL here
+
+    4:  {"name":"Bachira Meguru",   "position":"LM",  "stars":3,"ability":"Monster: 20% dodge chance",
+         "pac":89,"sho":82,"pas":80,"dri":95,"def":38,"phy":72,
+         "image":"",
+         "ovr":76},   # ← paste Bachira image URL here
+
+    5:  {"name":"Nagi Seishiro",    "position":"LW",  "stars":3,"ability":"Genius Touch: First shot always crits",
+         "pac":80,"sho":88,"pas":85,"dri":96,"def":35,"phy":70,
+         "image":"",
+         "ovr":75},   # ← paste Nagi image URL here
+
+    6:  {"name":"Chigiri Hyoma",    "position":"RW",  "stars":3,"ability":"Lightning Speed: Always attacks first",
+         "pac":99,"sho":82,"pas":75,"dri":88,"def":40,"phy":76,
+         "image":"",
+         "ovr":76},   # ← paste Chigiri image URL here
+
+    7:  {"name":"Kunigami Rensuke", "position":"CB",  "stars":5,"ability":"Cannon Shot: SHO +25 on turn 1",
+         "pac":75,"sho":88,"pas":65,"dri":70,"def":85,"phy":95,
+         "image":"",
+         "ovr":79},   # ← paste Kunigami image URL here
+
+    8:  {"name":"Ego Jinpachi",     "position":"LM",  "stars":3,"ability":"Blue Lock Tactics: Team OVR +15%",
+         "pac":72,"sho":78,"pas":88,"dri":80,"def":70,"phy":75,
+         "image":"",
+         "ovr":77},   # ← paste Ego image URL here
+
+    11: {"name":"Adam Blake",       "position":"ST",  "stars":4,"ability":"Predator: SHO +20% vs high OVR",
+         "pac":90,"sho":99,"pas":87,"dri":81,"def":62,"phy":91,
+         "image":"",
+         "ovr":85},   # ← paste Adam Blake image URL here
+
+    13: {"name":"Raichi Jingo",     "position":"CB",  "stars":3,"ability":"Berserker: PHY +10 each turn",
+         "pac":65,"sho":72,"pas":58,"dri":60,"def":82,"phy":88,
+         "image":"",
+         "ovr":70},   # ← paste Raichi image URL here
+
+    14: {"name":"Sendou Ness",      "position":"ST",  "stars":3,"ability":"Headband Striker: 15% crit chance",
+         "pac":74,"sho":78,"pas":65,"dri":72,"def":45,"phy":80,
+         "image":"",
+         "ovr":69},   # ← paste Sendou image URL here
+
+    15: {"name":"Blue Lock Trainee","position":"ST",  "stars":1,"ability":"None",
+         "pac":52,"sho":50,"pas":48,"dri":50,"def":30,"phy":55,
+         "image":"",
+         "ovr":47},   # ← paste image URL here
+
+    16: {"name":"BL Rookie CB",     "position":"CB",  "stars":1,"ability":"None",
+         "pac":40,"sho":38,"pas":42,"dri":40,"def":58,"phy":60,
+         "image":"",
+         "ovr":46},   # ← paste image URL here
+
+    17: {"name":"BL Rookie LM",     "position":"LM",  "stars":1,"ability":"None",
+         "pac":50,"sho":45,"pas":48,"dri":50,"def":32,"phy":48,
+         "image":"",
+         "ovr":45},   # ← paste image URL here
+
+    18: {"name":"BL Rookie RM",     "position":"RM",  "stars":1,"ability":"None",
+         "pac":50,"sho":45,"pas":48,"dri":50,"def":32,"phy":48,
+         "image":"",
+         "ovr":45},   # ← paste image URL here
+
+    19: {"name":"BL Rookie LW",     "position":"LW",  "stars":1,"ability":"None",
+         "pac":52,"sho":44,"pas":46,"dri":52,"def":30,"phy":46,
+         "image":"",
+         "ovr":45},   # ← paste image URL here
+
+    20: {"name":"BL Rookie RW",     "position":"RW",  "stars":1,"ability":"None",
+         "pac":52,"sho":44,"pas":46,"dri":52,"def":30,"phy":46,
+         "image":"",
+         "ovr":45},   # ← paste image URL here
+}
+
+# CARDS is used directly — OVR is set manually per card
+# Old saved cards (custom_cards.json) may still carry a "rarity" key — it is simply ignored/removed.
+for _c in CARDS_RAW.values():
+    if isinstance(_c, dict):
+        _c.pop("rarity", None)
+CARDS = CARDS_RAW
+
+# Apply any permanently-saved /createcard or /editcard changes on top of the
+# hardcoded card list, so they survive bot restarts.
+for _cid, _card in load_custom_cards().items():
+    if _card is None:
+        CARDS_RAW.pop(_cid, None)      # removed with /removecard
+    else:
+        CARDS_RAW[_cid] = _card
+
+# FORMATIONS, PACKS, STAR_MAP etc. all imported from config.py
+
+MAX_STARS = 5   # a card can be ranked up to 5 stars (stored internally as level 1..6)
+
+def dupes_needed(level: int) -> int:
+    return 1        # every star-up costs exactly one duplicate
+
+def get_card_level(p: dict, cid: int) -> int:
+    """Star level of a card ID = level of your BEST copy of it (teams use your best copy)."""
+    best, found = 1, False
+    for sid, c in (p.get("copies") or {}).items():
+        if c == cid:
+            found = True
+            best = max(best, get_copy_level(p, sid))
+    if not found:                                   # legacy fallback (before copies were synced)
+        best = p.get("card_levels", {}).get(str(cid), 1)
+    return min(best, MAX_STARS + 1)
+
+def get_copy_level(p: dict, sid: str) -> int:
+    """Level of ONE physical copy (stars are stored per serial, so new copies start at 0 stars)."""
+    return min((p.get("copy_levels") or {}).get(sid, 1), MAX_STARS + 1)
+
+def get_copy_ovr(p: dict, sid: str, cid: int) -> int:
+    return CARDS[cid]["ovr"] + (get_copy_level(p, sid) - 1) * OVR_PER_LEVEL
+
+def card_stars(p: dict, cid: int) -> int:
+    return get_card_level(p, cid) - 1
+
+STARDUST_STAR = "<:StarDust_Star:1572895776986636298>"   # custom emoji replacing the filled ★
+
+def star_bar(stars: int) -> str:
+    stars = max(0, min(MAX_STARS, stars))
+    return STARDUST_STAR * stars + "☆" * (MAX_STARS - stars)
+
+def get_card_ovr(p: dict, cid: int) -> int:
+    base  = CARDS[cid]["ovr"]
+    level = get_card_level(p, cid)
+    return base + (level - 1) * OVR_PER_LEVEL
+
+# ── Positions: a card can have several; playing a slot it fits gives +6 OVR, otherwise -9 ──
+POS_FIT_BONUS   = 6
+POS_FIT_PENALTY = 9
+VALID_POSITIONS = ("ST", "LW", "RW", "CAM", "CM", "LM", "RM", "LB", "RB", "CB")
+
+def card_positions(card: dict) -> list:
+    """Every position a card can play; the main one (card['position']) always comes first."""
+    main = card.get("position")
+    out = [main] if main else []
+    for x in (card.get("positions") or []):
+        if x and x not in out:
+            out.append(x)
+    return out
+
+def pos_label(card: dict) -> str:
+    """'ST' or 'ST/LW' for display."""
+    return "/".join(card_positions(card))
+
+def parse_positions(text: str, main: str = None):
+    """'lw, rw' -> (['ST','LW','RW'], None); returns (None, bad_token) on an unknown position."""
+    import re as _rx
+    out = [main] if main else []
+    for tok in _rx.split(r"[,/\s]+", (text or "").upper()):
+        if not tok:
+            continue
+        if tok not in VALID_POSITIONS:
+            return None, tok
+        if tok not in out:
+            out.append(tok)
+    return out, None
+
+def slot_fit(cid: int, slot_key: str) -> int:
+    """+6 if the card can play this slot's position, -9 if not."""
+    return POS_FIT_BONUS if slot_key.rstrip("0123456789") in card_positions(CARDS[cid]) else -POS_FIT_PENALTY
+
+def slot_card_ovr(p, cid: int, slot_key: str) -> int:
+    """The card's OVR when playing this slot (level boost + position fit)."""
+    base = get_card_ovr(p, cid) if p else CARDS[cid]["ovr"]
+    return base + slot_fit(cid, slot_key)
+
+# Match commentary lines
+# ══════════════════════════════════════════════════════════════════════════════
+# ARENA RANK SYSTEM
+# ══════════════════════════════════════════════════════════════════════════════
+
+# Ranks in ascending order. Each has: name, emoji, min ELO to enter, coin reward per win
+ARENA_RANKS = [
+    {"name": "Bronze",   "emoji": "<:bronze:1475768047967932562>", "min_rp": 0,    "coin_win": 100},
+    {"name": "Silver",   "emoji": "<:silver:1475767999171657799>", "min_rp": 300,  "coin_win": 175},
+    {"name": "Gold",     "emoji": "<:gold:1475768130352578583>",   "min_rp": 600,  "coin_win": 250},
+    {"name": "Platinum", "emoji": "<:platnium:1475768409143771221>", "min_rp": 900, "coin_win": 350},
+    {"name": "Supreme",  "emoji": "<:supreme:1475768447165267978>", "min_rp": 1200, "coin_win": 500},
+    {"name": "Egoist",   "emoji": "<:top250:1475768493487161358>", "min_rp": 1500, "coin_win": 750},
+]
+ARENA_START_ELO = 100     # every new player starts here
+ARENA_ELO_K     = 32      # max ELO swing per match (higher = faster movement)
+# ELO can't go below 0 (Bronze floor)
+ARENA_FLOOR = 0
+
+# Season end rewards by rank (coins awarded when owner runs /seasonend)
+SEASON_REWARDS = {
+    "Bronze":   {"coins": 15_000, "frame": None},
+    "Silver":   {"coins": 20_000, "frame": None},
+    "Gold":     {"coins": 30_000, "frame": None},
+    "Platinum": {"coins": 40_000, "frame": None},
+    "Supreme":  {"coins": 50_000, "frame": "🖼️ Supreme Icon Frame"},
+    "Egoist":   {"coins": 50_000, "frame": "🖼️ Egoist Icon Frame"},
+}
+
+def get_rank_info(rp: int) -> dict:
+    """Return the rank dict the player is currently in based on ELO."""
+    tier = ARENA_RANKS[0]
+    for r in ARENA_RANKS:
+        if rp >= r["min_rp"]:
+            tier = r
+    return tier
+
+def get_next_rank(rp: int) -> dict | None:
+    """Return the next rank above current, or None if already Egoist."""
+    current = get_rank_info(rp)
+    idx = ARENA_RANKS.index(current)
+    return ARENA_RANKS[idx + 1] if idx + 1 < len(ARENA_RANKS) else None
+
+def elo_change(h_elo: int, a_elo: int, h_score: float) -> tuple:
+    """Standard ELO. h_score: 1 = home win, 0.5 = draw, 0 = home loss.
+    Returns (home_delta, away_delta) as ints. The winner always gets at least +1."""
+    exp_h = 1 / (1 + 10 ** ((a_elo - h_elo) / 400))
+    d_h = round(ARENA_ELO_K * (h_score - exp_h))
+    d_a = round(ARENA_ELO_K * ((1 - h_score) - (1 - exp_h)))
+    if h_score == 1:   d_h = max(1, d_h)
+    elif h_score == 0: d_a = max(1, d_a)
+    return d_h, d_a
+
+def elo_delta(player_elo: int, opp_elo: int, score: float) -> int:
+    """ELO change for ONE player. Expected = 1/(1+10^((opp-player)/400)); change = K*(score-expected).
+    score: win 1, draw 0.5, loss 0. A win is always worth at least +1."""
+    exp = 1 / (1 + 10 ** ((opp_elo - player_elo) / 400))
+    d = round(ARENA_ELO_K * (score - exp))
+    return max(1, d) if score == 1 else d
+
+def rp_bar(rp: int) -> str:
+    """Visual ELO progress bar toward next rank."""
+    current = get_rank_info(rp)
+    nxt     = get_next_rank(rp)
+    if not nxt:
+        return "▰▰▰▰▰▰▰▰▰▰  **MAX RANK**"
+    seg_rp  = nxt["min_rp"] - current["min_rp"]
+    prog    = rp - current["min_rp"]
+    filled  = min(10, int((prog / seg_rp) * 10))
+    bar     = "▰" * filled + "▱" * (10 - filled)
+    pct     = min(100, int((prog / seg_rp) * 100))
+    return f"{bar}  **{pct}%**  ({prog}/{seg_rp} ELO)"
+
+# ── Match Commentary ──────────────────────────────────────────────────────────
+COMMENTARY = {
+    # Commentary is deliberately written in the energetic, action-by-action style
+    # used by the arena match examples.
+    "goal": [
+        "{scorer} unleashes a shot! BOOM! **GOAL!!!**",
+        "{scorer} Shoots!!! AND IT WENT TO THE BACK OF THE NET!!!",
+        "{scorer} winds up and strikes! AND IT'S A **GOAL!!!**",
+        "{scorer} sees the opening and FIRES! **GOAL!!!** Pure ego!",
+        "No hesitation from {scorer} — AND IT'S IN!!!",
+        "{scorer} finds the tiniest gap… WHAT A FINISH! **GOAL!!!**",
+    ],
+    "save": [
+        "{scorer} unleashes a shot! Denied! {defender} stands tall!",
+        "{scorer} Shoots!!! {defender} BLOCKED IT!!!",
+        "{scorer} winds up and strikes! {defender} shuts down the shot!",
+        "{scorer} fires! {defender} gets in the way — NOT TODAY!",
+    ],
+    "loose": [
+        "{scorer} unleashes a shot! {defender} gets a touch on it! The ball spills loose… {mid} reacts the fastest — they take it!",
+        "{scorer} Shoots!!! The keeper parries it away! A scramble begins… {mid} claims the rebound!",
+        "{scorer} fires! The shot is blocked into the air! An aerial duel is incoming… {mid} gets there first!",
+    ],
+    "miss": [
+        "{scorer} unleashes a shot! WIDE!",
+        "{scorer} Shoots!!! Off target — so close!",
+        "{scorer} goes for glory… but sends it over the bar!",
+        "{scorer} lines it up and fires — just past the post!",
+    ],
+    "chance": [
+        "{scorer} threads a dangerous ball through… but {defender} reads it and cuts it out!",
+        "{scorer} breaks into space! {defender} gets across and blocks the attempt!",
+        "{scorer} takes aim! {defender} gets a crucial deflection!",
+        "{scorer} finds room for the shot — {defender} gets a foot in!",
+    ],
+    "defense": [
+        "{defender} wins the duel with pure ego and clears the danger!",
+        "{defender} yoinks the ball from {scorer} like a cartoon thief.",
+        "{scorer} tries to break through, but {defender} tackles them immediately!",
+        "{defender} reads the pass perfectly — interception!",
+        "{defender} refuses to lose the duel and wins possession!",
+        "{defender} steps in at exactly the right moment — ball recovered!",
+    ],
+    "pressure": [
+        "{team} are pressing high — forcing a mistake in midfield!",
+        "{team} win the ball back instantly — relentless pressure!",
+        "{team} are on the front foot, pushing forward again!",
+        "The midfield battle is heating up — neither side gives an inch!",
+    ],
+    "foul": [
+        "A foul on {scorer}! Free kick awarded.",
+        "Late challenge! The referee awards a free kick to {team}.",
+    ],
+}
+
+
+# Build-up beats that lead into a chance (presentation only — they never change the score or the odds).
+# {a} = player on the ball · {b} = who receives it · {opp} = the defender he beat. Second item: who ends up with the ball.
+BUILDUP = {
+    "dribble": [
+        ("{a} Dribbles...", "a"),
+        ("{a} drives forward with the ball glued to their boots...", "a"),
+        ("{a} glides past the first challenge...", "a"),
+        ("{a} takes on {opp} — and wins!", "a"),
+        ("{a} cuts inside and leaves {opp} chasing!", "a"),
+    ],
+    "pass": [
+        ("The lane is clear! {a} threads an effortless ball to the free {b}!", "b"),
+        ("Nobody challenges {a}, and {b} is screaming for it — simple pass delivered!", "b"),
+        ("{a} beats their marker and slides an easy pass to {b}!", "b"),
+        ("{a} spots the run and slips a perfect ball into {b}'s path!", "b"),
+        ("A clever pass from {a} finds {b} in space!", "b"),
+        ("{a} launches a long pass toward {b}!", "b"),
+    ],
+    "duel": [
+        ("{a} wins the duel with pure ego and launches the ball to {b}!", "b"),
+        ("{a} yoinks the ball from {opp} like a cartoon thief.", "a"),
+        ("{a} muscles past {opp} and keeps the attack alive!", "a"),
+        ("{a} refuses to lose the battle and pokes the ball toward {b}!", "b"),
+    ],
+}
+
+
+# ── Playstyle commentary ──────────────────────────────────────────────────────
+# Used when the player involved has that playstyle (about 65% of the time).
+# kinds: goal / miss / chance (creator) / defense (defender); add "_late" for minute 75+.
+# {scorer} = the player named in the line, {defender} = the defender.
+PS_COMMENTARY = {
+    # ── Forwards ──
+    "Poacher": {
+        "goal": ["**GOAL!** {scorer} pounces on the loose ball — a pure poacher's finish!",
+                 "**GOAL!** Right place, right time again! {scorer} gobbles up the rebound!"],
+        "miss": ["{scorer} lurks in the box, but the poacher's chance goes begging — wide!"]},
+    "Target Man": {
+        "goal": ["**GOAL!** {scorer} muscles the defender off the ball and powers it home!",
+                 "**GOAL!** Strength wins out! {scorer} holds the ball up, turns and finishes!"],
+        "miss": ["{scorer} wins the physical battle, but the finish is off target!"]},
+    "Locked Attack": {
+        "goal": ["**GOAL!** {scorer} wins it back and finishes in one move — relentless!"],
+        "miss": ["{scorer} hunts down the ball and shoots — straight at the keeper!"]},
+    "Complete Forward": {
+        "goal": ["**GOAL!** The complete forward! {scorer} holds it up, makes the run and finishes!"],
+        "miss": ["{scorer} does everything right except the finish — wide!"]},
+    "Clutch Finisher": {
+        "goal": ["**GOAL!** {scorer} steps up and delivers — cool as you like!"],
+        "goal_late": ["**GOAL!** Clutch! {scorer} delivers late in the game — ice in the veins!",
+                      "**GOAL!** The big moment, the big finish! {scorer} was born for this!"],
+        "miss_late": ["{scorer} has the chance to be the hero but fires it wide!"]},
+    "Shadow Striker": {
+        "goal": ["**GOAL!** Out of nowhere! {scorer} appears from the shadows and buries it!",
+                 "**GOAL!** The second ball falls to {scorer} — and he does not miss!"],
+        "miss": ["{scorer} lurks on the edge of the box, but the shot is blocked away!"]},
+    "Workhorse": {
+        "goal": ["**GOAL!** {scorer} has worked all game for this — tireless effort rewarded!"],
+        "chance": ["{scorer} drops deep, wins it and feeds the midfield — the team ticks!"]},
+    # ── Wingers ──
+    "Speedster": {
+        "goal": ["**GOAL!** Pace! {scorer} leaves the defense for dead and slots it home!"],
+        "miss": ["{scorer} burns past everyone, but the finish lets him down!"],
+        "chance": ["{scorer} is off like a rocket — the defense cannot keep up!"]},
+    "Inverted Winger": {
+        "goal": ["**GOAL!** {scorer} cuts in on his strong foot and bends it into the far corner!"],
+        "miss": ["{scorer} cuts inside and curls it just wide!"],
+        "chance": ["{scorer} drifts inside looking for the shot — blocked!"]},
+    "Traditional Winger": {
+        "goal": ["**GOAL!** Byline, cross, finish! Classic wing play and {scorer} is there to score!"],
+        "chance": ["{scorer} hugs the touchline and whips in a cross — dangerous!"]},
+    "Dribbling Maestro": {
+        "goal": ["**GOAL!** {scorer} dances past two defenders and finishes — pure artistry!"],
+        "miss": ["{scorer} dribbles past everyone but runs out of room — shot blocked!"],
+        "chance": ["{scorer} skips past his marker with a stepover — the crowd rises!"]},
+    "Off-the-ball Runner": {
+        "goal": ["**GOAL!** {scorer} makes the run nobody tracks and is there to finish!"],
+        "miss_late": ["{scorer} is running on empty — the shot is weak and easily saved."],
+        "chance": ["{scorer} makes a clever run in behind — the ball just evades him!"]},
+    "Explosive Passes": {
+        "chance": ["{scorer} threads an explosive pass through the lines — chance created!"]},
+    "Wide Target Man": {
+        "goal": ["**GOAL!** {scorer} outmuscles his man on the flank and drives it home!"],
+        "chance": ["{scorer} wins the aerial duel on the wing and lays it off!"]},
+    # ── Midfielders ──
+    "Playmaker": {
+        "goal": ["**GOAL!** The playmaker gets on the scoresheet! {scorer} arrives late and finishes!"],
+        "chance": ["{scorer} pulls the strings in midfield — a defense-splitting pass!"]},
+    "Box to Box": {
+        "goal": ["**GOAL!** {scorer} covers the whole pitch and ends up in the box to finish!"],
+        "chance": ["{scorer} drives forward from deep, box to box — dangerous!"],
+        "defense": ["{defender} tracks back, wins the ball and starts the counter!"]},
+    "Anchor": {
+        "defense": ["{defender} sits deep and snuffs out the danger — the anchor holds firm!"]},
+    "Aggressive Game": {
+        "goal": ["**GOAL!** Attack, attack, attack! {scorer} finishes off the aggressive move!"],
+        "miss": ["{scorer} goes for glory but sends it wide — too eager!"],
+        "chance": ["{scorer} goes all-in on the attack — shot blocked!"]},
+    "LongShot Specialist": {
+        "goal": ["**GOAL!** Screamer! {scorer} unleashes a rocket from distance!"],
+        "miss": ["{scorer} tries his luck from 30 yards — flies over the bar!"],
+        "chance": ["{scorer} lets fly from distance — the keeper does well to tip it away!"]},
+    "Tempo Controller": {
+        "goal": ["**GOAL!** Calm and composed, {scorer} picks his spot and finishes!"],
+        "chance": ["{scorer} slows the game down, picks his moment and plays the killer ball!"]},
+    "Lifted Pass": {
+        "goal": ["**GOAL!** {scorer} gets on the end of a lofted ball and finishes!"],
+        "chance": ["{scorer} floats a lifted ball into the box — chaos in the area!"]},
+    # ── Fullbacks ──
+    "Overlapping Threat": {
+        "chance": ["{scorer} overlaps down the flank and delivers a dangerous ball!"],
+        "defense": ["{defender} recovers well after bombing forward and makes the tackle!"]},
+    "Defensive Minded": {
+        "defense": ["{defender} stays disciplined and shuts the door!"]},
+    "Crossing Machine": {
+        "chance": ["{scorer} whips in a perfect cross — it just evades everyone!"]},
+    "Dynamic Runner": {
+        "chance": ["{scorer} powers up the wing — relentless running!"],
+        "defense": ["{defender} sprints back to win the ball — an engine on the flank!"]},
+    "Tactical Pressing": {
+        "defense": ["{defender} presses perfectly and wins the ball high up the pitch!"]},
+    "Counter Attack": {
+        "chance": ["{scorer} releases a long ball on the counter — danger!"],
+        "defense": ["{defender} wins it and launches the counter in one move!"]},
+    "Sprint Merchant": {
+        "chance": ["{scorer} is a blur down the flank — no one can keep up!"],
+        "defense": ["{defender} outpaces the attacker and wins it cleanly!"],
+        "defense_late": ["{defender} is tiring now — barely gets back in time!"]},
+    # ── Centre-backs ──
+    "Sweeper": {
+        "defense": ["{defender} sweeps up behind the defense — danger cleared!"]},
+    "Brick Wall": {
+        "defense": ["{defender} is a brick wall — nothing gets through!"]},
+    "Ball-Playing": {
+        "chance": ["{scorer} plays a pinpoint ball out of defense — the attack is on!"],
+        "defense": ["{defender} steps out, wins it and calmly plays out from the back!"]},
+    "No-Nonsense": {
+        "defense": ["{defender} wants no part of this — hoofs it clear, no nonsense!"]},
+    "Last Man Standing": {
+        "defense": ["{defender} is the last man — and he stops the attack dead!"],
+        "defense_late": ["{defender} throws himself at it in the closing minutes — heroic defending!"]},
+    "Aerial Dominator": {
+        "defense": ["{defender} towers above everyone and heads it clear!"]},
+    "Enforcer": {
+        "defense": ["{defender} goes in hard — clean, but the crowd winces!"]},
+}
+
+def _ps_line(card, kind: str, minute: int, **fmt):
+    """A playstyle-flavoured commentary line for this player, or None (then the normal line is used)."""
+    d = PS_COMMENTARY.get((card or {}).get("_ps") or "", {})
+    pool = (d.get(kind + "_late") if minute > 75 else None) or d.get(kind)
+    if pool and random.random() < 0.65:
+        return random.choice(pool).format(**fmt)
+    return None
+
+# ─── Playstyles inside the match sim ──────────────────────────────────────────
+_STAT_KEYS = ("shoot", "pass", "drib", "counter", "second")
+_ATT_POS, _DEF_POS, _MID_POS = ("ST", "LW", "RW"), ("CB", "LB", "RB"), ("CM", "CAM", "LM", "RM")
+
+def _styles_for(pos: str) -> list:
+    """Playstyles a card can pick, decided by its position (LM/RM can use winger AND full-back styles)."""
+    out = list(STYLE_GROUPS.get(POSITION_GROUP.get(pos), []))
+    if pos in ("LM", "RM"):
+        out += [x for x in STYLE_GROUPS.get("FB", []) if x not in out]
+    return out
+
+def _valid_style(pos: str, name) -> bool:
+    return bool(name) and name in PLAYSTYLES and name in _styles_for(pos)
+
+def _style_mods(card: dict, st: dict) -> dict:
+    """Stat modifiers of one card right now (base style + time/score specials + teammates' effects)."""
+    m = dict.fromkeys(_STAT_KEYS, 0.0)
+    if "_home" not in card:
+        return m
+    home, minute = card["_home"], st["minute"]
+    ps = card.get("_ps")
+    if ps:
+        d = PLAYSTYLES[ps]
+        for k, v in d.get("mods", {}).items():
+            m[k] += v
+        sp, lead = d.get("special"), st["lead"][home]
+        if sp == "clutch":
+            m["shoot"] += .30 if minute > 75 else (-.08 if minute < 30 else 0)
+        elif sp == "shadow":
+            m["shoot"] += .40 if st["sb_ready"][home] else -.10
+        elif sp == "speedster":
+            diff = st["n_att"][home] - st["n_def"][not home]
+            if diff > 0:   m["shoot"] += .30; m["drib"] += .15
+            elif diff == 0: m["shoot"] -= .08
+            else:          m["shoot"] -= .25
+        elif sp == "runner" and minute > 75:
+            m["second"] -= d.get("mods", {}).get("second", 0)
+            for k in ("shoot", "pass", "drib", "counter"):
+                m[k] -= .08
+        elif sp == "tempo":
+            if lead > 0:   m["counter"] += .15; m["shoot"] -= .10
+            elif lead < 0: m["shoot"] += .15;   m["counter"] -= .12
+        elif sp == "sprint":
+            if minute <= 45: m["drib"] += .30; m["counter"] += .20
+            else:
+                for k in _STAT_KEYS:
+                    m[k] -= .12
+    pos = card.get("position")
+    for mate in st["roster"][home]:
+        mp = mate.get("_ps")
+        if not mp or mate is card:
+            continue
+        sp2 = PLAYSTYLES[mp].get("special")
+        if sp2 == "workhorse" and pos in _MID_POS:
+            m["pass"] += .06; m["second"] += .04
+        elif sp2 == "sweeper" and pos in _DEF_POS:
+            m["counter"] += .08
+    return {k: v * PLAYSTYLE_POWER for k, v in m.items()}
+
+def _ps_event_boost(sc: dict, mid: dict, cnt: dict):
+    """Goal-chance bonus from per-chance specials. Returns (boost, is_corner)."""
+    boost, corner = 0.0, False
+    for c, role in ((sc, "sc"), (mid, "mid")):
+        ps = c.get("_ps")
+        if not ps or "_cid" not in c:
+            continue
+        sp, key = PLAYSTYLES[ps].get("special"), (c["_home"], c["_cid"])
+        if sp == "trad_winger":
+            cnt[key] = cnt.get(key, 0) + 1
+            if cnt[key] % 2 == 0: boost += .20
+        elif sp == "playmaker" and role == "mid":
+            cnt[key] = cnt.get(key, 0) + 1
+            if cnt[key] % 3 == 0: boost += .25
+        elif sp == "explosive" and role == "mid":
+            boost += .12
+        elif sp == "maestro" and random.random() < .30:
+            boost += .25
+        elif sp == "lifted" and role == "mid" and random.random() < .20:
+            boost += .12; corner = True
+    return boost * PLAYSTYLE_POWER, corner
+
+# ─── Arena coaching ───────────────────────────────────────────────────────────
+# Coaching gives SMALL buffs only. Points per category (max 20) -> bonus rating (per-point values
+# below) -> tiny fraction via COACH_SCALE, capped per category and in total so it can never
+# outweigh card stats / OVR. Each category only touches its own action (no double-counting).
+COACH_CATS = ("drib", "counter", "pass", "shoot", "second")
+COACH_LABEL = {"drib": "Dribbles", "counter": "Counter", "pass": "Passes", "shoot": "Shoot", "second": "2nd Ball"}
+COACH_MAX_POINTS = 20
+COACH_PER_POINT = {"drib": 3.0, "counter": 1.75, "pass": 4.0, "shoot": 4.0, "second": 3.0}
+COACH_SCALE = .001            # bonus rating -> multiplier fraction (Passes 3/20 = +12 -> +1.2%)
+COACH_CAT_CAP = .06           # max fraction any one category can give
+COACH_TOTAL_CAP = .08         # open-play goal chance is never moved more than +/-8% by coaching+formation
+COACH_START_SLOTS, COACH_MAX_SLOTS, COACH_MAX_LEVEL = 1, 4, 50
+# Coin cost to upgrade FROM level n to n+1 (index n-1). Lv25-Lv50 are 100,000 each.
+COACH_COSTS = [8000, 9000, 10000, 11000, 12000, 13500, 15000, 17500, 20000, 22500, 25000, 27500,
+               30000, 33500, 37000, 42000, 48000, 54000, 60000, 66000, 72000, 78000, 84000, 90000] + [100000] * 26
+
+def coach_upgrade_cost(level: int):
+    """Coins to go from `level` to the next, or None at max level."""
+    level = int(level)
+    return None if level >= COACH_MAX_LEVEL else COACH_COSTS[max(1, level) - 1]
+
+def coach_upgrade(p: dict, amount="1"):
+    """Upgrade `amount` levels ("all" = as many as you can afford). Returns (ok, message)."""
+    c = p.setdefault("coaching", coach_default())
+    amount = str(amount).strip().lower()
+    want = 10**6 if amount == "all" else (int(amount) if amount.isdigit() else 0)
+    if want < 1:
+        return False, "Enter a positive number or `all`."
+    if coach_upgrade_cost(c.get("level", 1)) is None:
+        return False, "Coaching is already at max level."
+    done = spent = 0
+    while done < want:
+        cost = coach_upgrade_cost(c.get("level", 1))
+        if cost is None or int(p.get("coins", 0)) < cost:
+            break
+        p["coins"] = int(p.get("coins", 0)) - cost
+        c["level"] = int(c.get("level", 1)) + 1
+        done += 1; spent += cost
+    if not done:
+        need = coach_upgrade_cost(c.get("level", 1))
+        return False, f"You need **{need:,}** coins to upgrade (you have {int(p.get('coins', 0)):,})."
+    note = "" if done == want or amount == "all" else f" (could only afford {done} of {want})"
+    return True, f"Coaching is now Level **{c['level']}/{COACH_MAX_LEVEL}** (+{done} level{'s' if done > 1 else ''}, -{spent:,} coins){note}. +{done} coaching point{'s' if done > 1 else ''}."
+
+# Formation matchup (rock-paper-scissors, small): attacker's formation vs defender's formation.
+FORMATION_EDGE = .03
+_FORM_BEATS = {"Offensive": "Neutral", "Neutral": "Defensive", "Defensive": "Offensive"}
+
+def _form_kind(name: str) -> str:
+    return str(name or DEFAULT_FORMATION).split()[0]
+
+def formation_edge(att_form: str, def_form: str) -> float:
+    """+FORMATION_EDGE if the attacker's formation counters the defender's, -FORMATION_EDGE if countered."""
+    a, d = _form_kind(att_form), _form_kind(def_form)
+    if _FORM_BEATS.get(a) == d:
+        return FORMATION_EDGE
+    if _FORM_BEATS.get(d) == a:
+        return -FORMATION_EDGE
+    return 0.0
+
+def coach_default() -> dict:
+    return {"level": 1, "slots": COACH_START_SLOTS, "active": "1",
+            "presets": {"1": dict.fromkeys(COACH_CATS, 0)}, "assign": {}}
+
+def coach_points_cap(level: int) -> int:
+    return max(0, int(level))            # 1 coaching point per level
+
+def coach_spent(preset: dict) -> int:
+    return sum(int(preset.get(k, 0)) for k in COACH_CATS)
+
+def coach_allocate(p: dict, cat: str, pts: int, preset_id: str = None):
+    """Add (or, if negative, remove) points in one category of a preset. Returns (ok, message)."""
+    if cat not in COACH_CATS:
+        return False, "Unknown category."
+    c = p.setdefault("coaching", coach_default())
+    pid = str(preset_id or c.get("active", "1"))
+    if pid not in c["presets"]:
+        return False, "That preset slot isn't unlocked."
+    pre = c["presets"][pid]
+    new = int(pre.get(cat, 0)) + int(pts)
+    if new < 0 or new > COACH_MAX_POINTS:
+        return False, f"{COACH_LABEL[cat]} must stay between 0 and {COACH_MAX_POINTS}."
+    if coach_spent(pre) + int(pts) > coach_points_cap(c.get("level", 1)):
+        return False, "Not enough coaching points for your level."
+    pre[cat] = new
+    return True, f"{COACH_LABEL[cat]}: {new}/{COACH_MAX_POINTS} (+{new * COACH_PER_POINT[cat]:g})"
+
+def coach_unlock_slot(p: dict):
+    c = p.setdefault("coaching", coach_default())
+    if int(c.get("slots", 1)) >= COACH_MAX_SLOTS:
+        return False, "All preset slots are unlocked."
+    c["slots"] = int(c.get("slots", 1)) + 1
+    c["presets"][str(c["slots"])] = dict.fromkeys(COACH_CATS, 0)
+    return True, f"Preset slot {c['slots']}/{COACH_MAX_SLOTS} unlocked."
+
+def coach_mods(player: dict, team: dict = None) -> dict:
+    """Small capped multiplier fractions per category for this player's preset (team assignment, else active)."""
+    out = dict.fromkeys(COACH_CATS, 0.0)
+    c = (player or {}).get("coaching")
+    if not c:
+        return out
+    pid = (c.get("assign") or {}).get((team or {}).get("name")) or c.get("active", "1")
+    pre = (c.get("presets") or {}).get(str(pid)) or {}
+    for k in COACH_CATS:
+        pts = max(0, min(COACH_MAX_POINTS, int(pre.get(k, 0) or 0)))
+        out[k] = min(COACH_CAT_CAP, pts * COACH_PER_POINT[k] * COACH_SCALE)
+    return out
+
+def simulate_match(home_team: dict, away_team: dict, home_name: str, away_name: str, hp: dict = None, ap: dict = None, a_ovr_override: int = None):
+    """Simulate a 90-minute 5v5 match using card stats, formation and playstyles."""
+    h_ovr = team_total_ovr(home_team, hp)
+    a_ovr = team_total_ovr(away_team, ap) if a_ovr_override is None else a_ovr_override
+    h_form = FORMATIONS.get(home_team.get("formation", DEFAULT_FORMATION), FORMATIONS[DEFAULT_FORMATION])
+    a_form = FORMATIONS.get(away_team.get("formation", DEFAULT_FORMATION), FORMATIONS[DEFAULT_FORMATION])
+
+    def roster(team, player, home):
+        styles = (player or {}).get("playstyles") or {}
+        out = []
+        for slot, cid in (team.get("slots") or {}).items():
+            if cid and cid in CARDS:
+                c = dict(CARDS[cid])
+                slot_pos = slot.rstrip("0123456789")
+                if slot_pos in card_positions(c):
+                    c["position"] = slot_pos
+                c.update(
+                    _cid=cid, _home=home,
+                    _ps=styles.get(str(cid)) if _valid_style(c["position"], styles.get(str(cid))) else None,
+                    _st={"sht": 0, "gl": 0, "pas": 0, "stl": 0, "blk": 0, "int": 0, "sb": 0},
+                )
+                out.append(c)
+        return out
+
+    h_r, a_r = roster(home_team, hp, True), roster(away_team, ap, False)
+    # Keep the simulator safe even if an old/unfinished team has empty slots.
+    for rows, team_name, home in ((h_r, home_name, True), (a_r, away_name, False)):
+        if not rows:
+            rows.append({
+                "name": team_name, "position": "ST", "positions": ["ST"],
+                "pac": 70, "sho": 70, "pas": 70, "dri": 70, "def": 70, "phy": 70,
+                "ovr": 70, "_cid": None, "_home": home, "_ps": None,
+                "_st": {"sht": 0, "gl": 0, "pas": 0, "stl": 0, "blk": 0, "int": 0, "sb": 0},
+            })
+    def pool(rows, positions):
+        return [c for c in rows if c.get("position") in positions]
+
+    h_att, a_att = pool(h_r, _ATT_POS) or h_r, pool(a_r, _ATT_POS) or a_r
+    h_def_p, a_def_p = pool(h_r, _DEF_POS) or h_r, pool(a_r, _DEF_POS) or a_r
+    h_mid, a_mid = pool(h_r, _MID_POS) or h_r, pool(a_r, _MID_POS) or a_r
+
+    def pn(card):
+        return card.get("name", "Unknown") if isinstance(card, dict) else str(card)
+
+    def stat(card, key, default=70):
+        try:
+            return max(1, min(99, float(card.get(key, default))))
+        except (TypeError, ValueError, AttributeError):
+            return float(default)
+
+    def weighted_pick(rows, key, secondary=None):
+        rows = list(rows)
+        if not rows:
+            return None
+        weights = []
+        for c in rows:
+            w = 0.25 + stat(c, key) / 100.0
+            if secondary:
+                w += 0.35 * stat(c, secondary) / 100.0
+            weights.append(w)
+        return random.choices(rows, weights=weights, k=1)[0]
+
+    def avg(rows, fn, default=75.0):
+        return sum(fn(c) for c in rows) / len(rows) if rows else default
+
+    # Individual card stats now influence team strength, not just the summed OVR.
+    h_attack_stats = avg(h_r, lambda c: .40 * stat(c, "sho") + .25 * stat(c, "dri") + .20 * stat(c, "pas") + .15 * stat(c, "pac"))
+    a_attack_stats = avg(a_r, lambda c: .40 * stat(c, "sho") + .25 * stat(c, "dri") + .20 * stat(c, "pas") + .15 * stat(c, "pac"))
+    h_def_stats = avg(h_r, lambda c: .55 * stat(c, "def") + .25 * stat(c, "phy") + .20 * stat(c, "pac"))
+    a_def_stats = avg(a_r, lambda c: .55 * stat(c, "def") + .25 * stat(c, "phy") + .20 * stat(c, "pac"))
+
+    h_co, a_co = coach_mods(hp, home_team), coach_mods(ap, away_team)
+    h_fe = formation_edge(home_team.get("formation", DEFAULT_FORMATION), away_team.get("formation", DEFAULT_FORMATION))
+    a_fe = -h_fe
+
+    h_atk = max(1.0, h_ovr * h_form["atk_bonus"] * (.50 + h_attack_stats / 100.0))
+    a_atk = max(1.0, a_ovr * a_form["atk_bonus"] * (.50 + a_attack_stats / 100.0))
+    h_def = max(1.0, h_ovr * h_form["def_bonus"] * (.50 + h_def_stats / 100.0))
+    a_def = max(1.0, a_ovr * a_form["def_bonus"] * (.50 + a_def_stats / 100.0))
+
+    def lineup(team, player):
+        out = []
+        for slot, cid in (team.get("slots") or {}).items():
+            if cid and cid in CARDS:
+                out.append((CARDS[cid]["name"], CARDS[cid]["position"], slot_card_ovr(player, cid, slot)))
+        return out
+
+    h_goals, a_goals, events = [], [], []
+    h_assists, a_assists, ball = {}, {}, {}
+    corners, fkicks, fouls = {True: 0, False: 0}, {True: 0, False: 0}, 0
+    mins_used = set()
+    st = {
+        "minute": 1,
+        "lead": {True: 0, False: 0},
+        "sb_ready": {True: False, False: False},
+        "n_att": {True: len(h_att), False: len(a_att)},
+        "n_def": {True: len(h_def_p), False: len(a_def_p)},
+        "roster": {True: h_r, False: a_r},
+    }
+    style_counts = {}
+
+    def bump(card, key):
+        if isinstance(card, dict) and card.get("_st") is not None:
+            card["_st"][key] += 1
+
+    def rand_min(half):
+        lo, hi = (1, 45) if half == 1 else (46, 90)
+        available = [m for m in range(lo, hi + 1) if m not in mins_used]
+        if not available:
+            return random.randint(lo, hi)
+        minute = random.choice(available)
+        mins_used.add(minute)
+        return minute
+
+    def build_up(minute, prev_m, is_home, attacking, shooter, creator, defender):
+        """Create one or two coherent lead-in beats; the final pass reaches the shooter."""
+        if random.random() > 0.84:
+            return
+        free = [m for m in range(max(prev_m + 1, minute - 6), minute) if m not in mins_used]
+        if not free:
+            return
+        count = 2 if len(free) >= 2 and random.random() < 0.30 else 1
+        chosen_minutes = sorted(random.sample(free, min(count, len(free))))
+        first = weighted_pick(attacking, "dri", "pac") or shooter
+        passer = creator if creator is not shooter else first
+        for idx, m in enumerate(chosen_minutes):
+            final_beat = idx == len(chosen_minutes) - 1
+            if final_beat and passer is not shooter:
+                kind = "pass"
+                a, b = passer, shooter
+            elif count == 1 and random.random() < 0.45:
+                kind, a, b = "dribble", first, shooter
+            else:
+                kind, a, b = "dribble", first, shooter
+            template, possession = random.choice(BUILDUP[kind])
+            line = template.format(a=pn(a), b=pn(b), opp=pn(defender))
+            mins_used.add(m)
+            ball[m] = (is_home, b if possession == "b" else a)
+            events.append((m, line, False, is_home))
+
+    def add_goal(is_home, minute, scorer, assister=None):
+        scorer_name = pn(scorer)
+        bump(scorer, "sht")
+        bump(scorer, "gl")
+        (h_goals if is_home else a_goals).append((minute, scorer_name))
+        if assister and assister is not scorer:
+            (h_assists if is_home else a_assists)[minute] = pn(assister)
+            bump(assister, "pas")
+        other_mid = a_mid if is_home else h_mid
+        restart = weighted_pick(other_mid, "pas")
+        if restart:
+            ball[minute] = (not is_home, restart)
+
+    def second_ball_won(is_home, creator, defender):
+        """Open-play second-ball duel: PHY decides, coaching 2nd Ball nudges it for the attacking side."""
+        co_a, co_d = (h_co, a_co) if is_home else (a_co, h_co)
+        edge = co_a["second"] - co_d["second"]
+        return random.random() < max(.25, min(.75, .50 + (stat(creator, "phy") - stat(defender, "phy")) / 250.0 + edge))
+
+    def resolve_corner(minute, is_home, attacking, defending, taker, target, marker, team_name):
+        """A corner is its own set-piece contest; it is not an automatic high-quality shot."""
+        corners[is_home] += 1
+        co_a, co_d = (h_co, a_co) if is_home else (a_co, h_co)
+        line = f"{pn(taker)} swings it in! {pn(target)} attacks the delivery…"
+        roll = random.random()
+        aerial = (.50 * stat(target, "phy") + .30 * stat(target, "sho") + .20 * stat(target, "pac"))
+        marking = (.60 * stat(marker, "def") + .40 * stat(marker, "phy"))
+        corner_goal_p = max(.045, min(.17, .105 + (aerial - marking) / 500.0 + (stat(taker, "pas") - 75) / 900.0))
+        # Coaching Passes improves the delivery; defending Counter helps the marking (each used once here).
+        corner_goal_p = max(.045, min(.17, corner_goal_p * (1 + co_a["pass"]) * max(.92, 1 - co_d["counter"])))
+        def corner_second_ball(minute, is_home, target, marker):
+            # Only fires when the attacking side out-coaches the defence at 2nd Ball, so matches
+            # with no coaching are unchanged. Small chance to recycle the corner for a follow-up shot.
+            d = co_a["second"] - co_d["second"]
+            if d > 0 and random.random() < min(.20, d * 3):
+                bump(target, "sb")
+                ball[minute] = (is_home, target)
+                events.append((minute, f"The clearance drops loose — {pn(target)} wins the second ball!", False, is_home))
+                if random.random() < .10:
+                    add_goal(is_home, minute, target)
+                    events.append((minute, f"{pn(target)} fires it in from the scramble — IT'S IN!!!", True, is_home))
+        if roll < corner_goal_p:
+            add_goal(is_home, minute, target, taker)
+            goal_line = f"{pn(taker)} curls in the corner… {pn(target)} meets it — IT'S IN!!!"
+            events.append((minute, goal_line, True, is_home))
+        elif roll < corner_goal_p + .34:
+            bump(marker, "blk")
+            events.append((minute, f"{pn(target)} rises… but {pn(marker)} gets there first and clears it!", False, is_home))
+            ball[minute] = (not is_home, marker)
+            corner_second_ball(minute, is_home, target, marker)
+        elif roll < corner_goal_p + .62:
+            bump(target, "sht")
+            events.append((minute, f"{pn(target)} gets a header away! Denied by {pn(marker)}!", False, is_home))
+            ball[minute] = (not is_home, marker)
+            corner_second_ball(minute, is_home, target, marker)
+        else:
+            bump(marker, "int")
+            events.append((minute, f"Corner pass from {pn(taker)} — stolen by {pn(marker)}!", False, is_home))
+            ball[minute] = (not is_home, marker)
+
+    for half in (1, 2):
+        prev_m = 0 if half == 1 else 45
+        # 20–24 main attacking sequences; with build-up beats this creates a lively feed
+        # similar in density to the user's 1'–90' example.
+        attack_minutes = sorted(rand_min(half) for _ in range(random.randint(10, 12)))
+        for minute in attack_minutes:
+            st["minute"] = minute
+            st["lead"] = {True: len(h_goals) - len(a_goals), False: len(a_goals) - len(h_goals)}
+            h_mods = [_style_mods(c, st) for c in h_r]
+            a_mods = [_style_mods(c, st) for c in a_r]
+            h_second = min(1.25, max(.75, 1 + .35 * sum(x["second"] for x in h_mods)))
+            a_second = min(1.25, max(.75, 1 + .35 * sum(x["second"] for x in a_mods)))
+            is_home = random.random() < (h_atk * h_second) / max(1.0, h_atk * h_second + a_atk * a_second)
+            if is_home:
+                attacking, attack_pool, defend_pool = h_r, h_att, a_def_p
+                midfield_pool, defending_mods = h_mid, a_mods
+                attack_power, defend_power = h_atk, a_def
+                team_name = home_name
+            else:
+                attacking, attack_pool, defend_pool = a_r, a_att, h_def_p
+                midfield_pool, defending_mods = a_mid, h_mods
+                attack_power, defend_power = a_atk, h_def
+                team_name = away_name
+
+            shooter_pool = attack_pool or attacking
+            shooter = weighted_pick(shooter_pool, "sho", "dri") or random.choice(shooter_pool)
+            creators = [c for c in (midfield_pool or attacking) if c is not shooter]
+            creator = weighted_pick(creators, "pas", "dri") if creators else shooter
+            defender = weighted_pick(defend_pool or (a_r if is_home else h_r), "def", "phy")
+            if defender is None:
+                defender = shooter
+
+            # OVR + formation decide the matchup; individual SHO/PAS/DRI/DEF/PHY
+            # adjust the actual duel and finishing chance.
+            base_goal_p = .28 * (attack_power / max(1.0, attack_power + defend_power)) * 2.0
+            shooter_mod = 1.0 + (stat(shooter, "sho") - 80) / 240.0
+            creator_mod = 1.0 + (stat(creator, "pas") - 80) / 500.0
+            dribble_mod = 1.0 + (stat(shooter, "dri") - 80) / 600.0
+            defender_mod = 1.0 - (stat(defender, "def") - 80) / 650.0
+            f_shooter = _style_mods(shooter, st)
+            f_creator = _style_mods(creator, st)
+            f_defender = _style_mods(defender, st)
+            style_factor = (1 + f_shooter["shoot"]) * (1 + .45 * f_creator["pass"]) * (1 + .25 * f_shooter["drib"])
+            style_factor *= max(.78, 1 - .35 * f_defender["counter"])
+            # Coaching + formation matchup: one small multiplier, each category used once, capped overall.
+            co_a, co_d = (h_co, a_co) if is_home else (a_co, h_co)
+            fe = h_fe if is_home else a_fe
+            coach_factor = (1 + co_a["shoot"]) * (1 + .6 * co_a["pass"]) * (1 + .5 * co_a["drib"])
+            coach_factor *= max(.92, 1 - co_d["counter"]) * (1 + fe)
+            coach_factor = max(1 - COACH_TOTAL_CAP, min(1 + COACH_TOTAL_CAP, coach_factor))
+            goal_p = max(.15, min(.39, base_goal_p * shooter_mod * creator_mod * dribble_mod * defender_mod * style_factor * coach_factor))
+
+            build_up(minute, prev_m, is_home, attacking, shooter, creator, defender)
+            prev_m = minute
+            ball[minute] = (is_home, shooter)
+            st["sb_ready"] = {True: False, False: False}
+            sn, dn, mn = pn(shooter), pn(defender), pn(creator)
+
+            # The rest of the outcomes share the probability left after the shot's goal chance.
+            remaining = 1.0 - goal_p
+            p_save = remaining * .26
+            p_miss = remaining * .20
+            p_block = remaining * .22
+            p_defend = remaining * .18
+            # final remaining 14% is pressure / loose possession
+            roll = random.random()
+            edge = goal_p
+
+            if roll < edge:
+                line = _ps_line(shooter, "goal", minute, scorer=sn) or random.choice(COMMENTARY["goal"]).format(scorer=sn, defender=dn, mid=mn)
+                add_goal(is_home, minute, shooter, creator if creator is not shooter and random.random() < .78 else None)
+                events.append((minute, line, True, is_home))
+            elif roll < edge + p_save:
+                bump(shooter, "sht")
+                # A saved shot can produce a contested aerial/second ball.
+                if random.random() < .38:
+                    attacker_wins = second_ball_won(is_home, creator, defender)
+                    if attacker_wins:
+                        bump(creator, "sb")
+                        line = random.choice(COMMENTARY["loose"]).format(scorer=sn, defender=dn, mid=mn)
+                        ball[minute] = (is_home, creator)
+                    else:
+                        bump(defender, "sb")
+                        line = f"{sn} Shoots!!! {dn} gets a touch! An aerial duel is incoming… {dn} reacts the fastest — they take it!"
+                        ball[minute] = (not is_home, defender)
+                else:
+                    line = random.choice(COMMENTARY["save"]).format(scorer=sn, defender=dn, mid=mn)
+                    ball[minute] = (not is_home, defender)
+                events.append((minute, line, False, is_home))
+            elif roll < edge + p_save + p_miss:
+                bump(shooter, "sht")
+                line = _ps_line(shooter, "miss", minute, scorer=sn) or random.choice(COMMENTARY["miss"]).format(scorer=sn, defender=dn, mid=mn)
+                events.append((minute, line, False, is_home))
+                ball[minute] = (not is_home, defender)
+            elif roll < edge + p_save + p_miss + p_block:
+                bump(shooter, "sht")
+                bump(defender, "blk")
+                if random.random() < .36:
+                    events.append((minute, f"{sn} Shoots!!! Deflected out by {dn}! Goes out for a corner!", False, is_home))
+                    taker = weighted_pick(midfield_pool or attacking, "pas", "pac") or creator
+                    target = weighted_pick(attack_pool, "phy", "sho") or shooter
+                    marker = weighted_pick(defend_pool, "def", "phy") or defender
+                    resolve_corner(minute, is_home, attacking, defend_pool, taker, target, marker, team_name)
+                else:
+                    events.append((minute, f"{sn} unleashes a shot! {dn} BLOCKED IT!!! The ball flies up high into the air…", False, is_home))
+                    attacker_wins = second_ball_won(is_home, creator, defender)
+                    winner = creator if attacker_wins else defender
+                    ball[minute] = (is_home if attacker_wins else not is_home, winner)
+                    events.append((minute, f"An aerial duel is incoming! {pn(winner)} reacts the fastest — they take it!", False, is_home if attacker_wins else not is_home))
+            elif roll < edge + p_save + p_miss + p_block + p_defend:
+                bump(defender, random.choice(("int", "stl")))
+                bump(defender, "sb")
+                line = random.choice(COMMENTARY["defense"]).format(defender=dn, scorer=sn, mid=mn)
+                events.append((minute, line, False, not is_home))
+                ball[minute] = (not is_home, defender)
+            else:
+                if random.random() < .22:
+                    fouls += 1
+                    fkicks[is_home] += 1
+                    line = random.choice(COMMENTARY["foul"]).format(scorer=sn, team=team_name)
+                else:
+                    line = random.choice(COMMENTARY["pressure"]).format(team=team_name)
+                events.append((minute, line, False, is_home))
+                ball[minute] = (is_home, creator)
+
+    events.sort(key=lambda item: item[0])
+    return {
+        "h_goals": h_goals, "a_goals": a_goals,
+        "h_score": len(h_goals), "a_score": len(a_goals),
+        "events": events,
+        "h_total_ovr": h_ovr, "a_total_ovr": a_ovr,
+        "h_form": home_team.get("formation", DEFAULT_FORMATION),
+        "a_form": away_team.get("formation", DEFAULT_FORMATION),
+        "h_cards": [CARDS[c] for c in home_team.get("slots", {}).values() if c and c in CARDS],
+        "a_cards": [CARDS[c] for c in away_team.get("slots", {}).values() if c and c in CARDS],
+        "h_assists": h_assists, "a_assists": a_assists, "ball": ball,
+        "h_name": home_name, "a_name": away_name,
+        "h_lineup": lineup(home_team, hp), "a_lineup": lineup(away_team, ap),
+        "h_stats": [(c["position"], c["name"], dict(c["_st"])) for c in h_r],
+        "a_stats": [(c["position"], c["name"], dict(c["_st"])) for c in a_r],
+        "corners": corners, "fkicks": fkicks, "fouls": fouls,
+        "added": min(5, fouls),
+    }
+
+# ─── Team OVR helper ──────────────────────────────────────────────────────────
+def team_total_ovr(team: dict, p: dict = None) -> int:
+    """Sum of every lineup card's OVR: level boosts (when the player is given) and +6 / -9 for playing
+    a slot that does / doesn't match one of the card's positions."""
+    total = 0
+    for key, cid in (team.get("slots") or {}).items():
+        if cid and cid in CARDS:
+            total += slot_card_ovr(p, cid, key)
+    return total
+
+# ─── Arena scoreboard image ───────────────────────────────────────────────────
+import base64 as _b64
+import glob as _glob
+
+_ARENA_BG_B64 = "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"
+
+_FONT_CACHE = {}
+def _arena_font(size: int, bold: bool = True):
+    """Finds a usable TrueType font (drop an 'arena_font.ttf' next to the bot to force one)."""
+    key = (size, bold)
+    if key in _FONT_CACHE:
+        return _FONT_CACHE[key]
+    here = os.path.dirname(os.path.abspath(__file__))
+    paths = [os.path.join(here, "arena_font.ttf")]
+    if bold:
+        paths += ["/system/fonts/Roboto-Bold.ttf", "/system/fonts/GoogleSans-Bold.ttf",
+                  "/system/fonts/NotoSans-Bold.ttf", "/system/fonts/DroidSans-Bold.ttf",
+                  "/system/fonts/SamsungOne-700.ttf",
+                  "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                  "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"]
+        paths += sorted(_glob.glob("/system/fonts/*Bold*.ttf"))
+    paths += ["/system/fonts/Roboto-Regular.ttf", "/system/fonts/GoogleSans-Regular.ttf",
+              "/system/fonts/NotoSans-Regular.ttf", "/system/fonts/DroidSans.ttf",
+              "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+              "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"]
+    font = None
+    for pth in paths:
+        if os.path.exists(pth):
+            try:
+                font = ImageFont.truetype(pth, size)
+                break
+            except Exception:
+                continue
+    if font is None:
+        try:
+            font = ImageFont.load_default(size)
+        except TypeError:
+            font = ImageFont.load_default()
+    _FONT_CACHE[key] = font
+    return font
+
+def _fit_font(draw, text: str, size: int, max_w: int, bold: bool = True):
+    """Shrinks the font until the text fits max_w, then truncates with an ellipsis if needed."""
+    while size > 9:
+        f = _arena_font(size, bold)
+        if draw.textlength(text, font=f) <= max_w:
+            return f, text
+        size -= 1
+    f = _arena_font(size, bold)
+    while len(text) > 1 and draw.textlength(text + "…", font=f) > max_w:
+        text = text[:-1]
+    return f, text + "…"
+
+def _draw_ball(draw, cx: float, cy: float, r: float):
+    """Tiny football icon (white ball, dark centre patch)."""
+    import math
+    draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(245, 247, 255), outline=(20, 28, 50))
+    pr = r * 0.48
+    pts = [(cx + pr * math.cos(math.radians(-90 + 72 * i)),
+            cy + pr * math.sin(math.radians(-90 + 72 * i))) for i in range(5)]
+    draw.polygon(pts, fill=(25, 30, 48))
+    for p_ in pts:
+        ex = cx + (p_[0] - cx) * 1.85
+        ey = cy + (p_[1] - cy) * 1.85
+        draw.line((p_[0], p_[1], ex, ey), fill=(25, 30, 48), width=1)
+
+def generate_arena_scoreboard(h_team: str, h_tag: str, h_score: int, h_scorers: list,
+                              a_team: str, a_tag: str, a_score: int, a_scorers: list) -> bytes:
+    """Draws the match banner: team names + #tags, big score, winner line and scorers."""
+    img  = Image.open(io.BytesIO(_b64.b64decode(_ARENA_BG_B64))).convert("RGB")
+    W, H = img.size                      # 1200 x 400
+    draw = ImageDraw.Draw(img)
+    S    = W / 600.0                     # layout was designed on a 600x200 canvas
+
+    WHITE, GREY, SOFT = (255, 255, 255), (150, 163, 190), (226, 232, 246)
+    LEFT_EDGE, RIGHT_EDGE = 200 * S, 388 * S
+    COL_W = 178 * S
+
+    def text_at(x, y, text, font, fill, align="left", bold_px=0, valign="top"):
+        w = draw.textlength(text, font=font)
+        x0 = x - w if align == "right" else (x - w / 2 if align == "center" else x)
+        try:
+            top, bottom = font.getbbox(text)[1], font.getbbox(text)[3]
+        except Exception:
+            top, bottom = 0, 0
+        y0 = (y - bottom) if valign == "bottom" else (y - top)
+        draw.text((x0, y0), text, font=font, fill=fill,
+                  stroke_width=bold_px, stroke_fill=fill)
+        return w
+
+    # ── Team names + tags ──
+    for team, tag, edge, align in ((h_team, h_tag, LEFT_EDGE, "right"), (a_team, a_tag, RIGHT_EDGE, "left")):
+        f, t = _fit_font(draw, team, int(30 * S), int(COL_W))
+        text_at(edge, 80 * S, t, f, WHITE, align, valign="bottom")
+        f2, t2 = _fit_font(draw, f"#{tag}", int(13 * S), int(COL_W), bold=False)
+        text_at(edge, 86 * S, t2, f2, GREY, align)
+
+    # ── Score + winner line ──
+    cx = W / 2
+    f_score = _arena_font(int(46 * S))
+    text_at(cx, 44 * S, f"{h_score} \u2013 {a_score}", f_score, WHITE, "center")
+    if h_score > a_score:
+        verdict = f"{h_team} Wins!"
+    elif a_score > h_score:
+        verdict = f"{a_team} Wins!"
+    else:
+        verdict = "Draw!"
+    f_v, verdict = _fit_font(draw, verdict, int(17 * S), int(170 * S), bold=False)
+    text_at(cx, 100 * S, verdict, f_v, SOFT, "center")
+
+    # ── Scorers ──
+    def scorer_lines(names):
+        counts = {}
+        for n in names:
+            counts[n] = counts.get(n, 0) + 1
+        return list(counts.items())
+
+    f_sc = _arena_font(int(14 * S), bold=False)
+    ball_r = 5.8 * S
+    for names, edge, align in ((h_scorers, LEFT_EDGE, "right"), (a_scorers, RIGHT_EDGE, "left")):
+        rows = scorer_lines(names)
+        extra = 0
+        if len(rows) > 4:
+            extra, rows = len(rows) - 3, rows[:3]
+        y = 112 * S
+        step = 21 * S
+        for name, n in rows:
+            label = f"{name} +{n}"
+            while draw.textlength(label, font=f_sc) > COL_W - 2 * ball_r - 6 and len(name) > 3:
+                name = name[:-2]
+                label = f"{name}\u2026 +{n}"
+            w = draw.textlength(label, font=f_sc)
+            total_w = w + 5 * S + 2 * ball_r
+            x0 = edge - total_w if align == "right" else edge
+            text_at(x0, y, label, f_sc, SOFT, "left", bold_px=0)
+            try:
+                cap = f_sc.getbbox("H")
+                mid = y + (cap[3] - cap[1]) / 2
+            except Exception:
+                mid = y + 6 * S
+            _draw_ball(draw, x0 + w + 5 * S + ball_r, mid, ball_r)
+            y += step
+        if extra:
+            text_at(edge, y, f"+{extra} more", f_sc, GREY, align)
+
+    out = io.BytesIO()
+    img.save(out, "PNG")
+    return out.getvalue()
+
+# ─── Live arena feed ──────────────────────────────────────────────────────────
+_ARENA_BUSY: set = set()
+ARENA_DURATION = 180     # seconds the live match takes (~4.5s per beat, like the reference). Lower = faster
+ARENA_TICKS    = 12      # message updates (every ARENA_DURATION/ARENA_TICKS s)
+
+ARENA_SCOREBOARD_IMAGE = False   # set True to also attach the old scoreboard picture
+
+def _goal_fields(result, upto=90, final=False):
+    """Goal log: '43' ⚽ Scorer' with the assist in italics underneath, HT / FT markers."""
+    rows = sorted([(m, True, n) for m, n in result["h_goals"] if m <= upto] +
+                  [(m, False, n) for m, n in result["a_goals"] if m <= upto])
+    out = []
+    def add(rs):
+        for m, is_h, n in rs:
+            ast = (result["h_assists"] if is_h else result["a_assists"]).get(m)
+            out.append(f"**{_min_label(m)}** ⚽ **{n}**" + ("" if is_h else " (Away)"))
+            if ast:
+                out.append(f"*{ast}*")
+    add([r for r in rows if r[0] <= 45])
+    if upto >= 45 or final:
+        out.append("─────────── HT ───────────")
+    add([r for r in rows if r[0] > 45])
+    if final:
+        out.append("─────────── FT ───────────")
+    return "\n".join(out)[:1024] if rows or upto >= 45 or final else None
+
+def _match_embed(result, h_team, a_team, h_name, a_name, h_mention, a_mention,
+                 h_rank, a_rank, minute, line, hs, as_, ball=None, color=C_BLUE, final=False):
+    """Live match card: score title, away name, minute + commentary, ball holder (card thumbnail),
+    Home line-up, goal log, Away line-up."""
+    desc = f"**{a_name}**\n\n**{_min_label(minute)}** {line}"
+    if ball:
+        side, card = ball
+        nm  = card.get("name", "?") if isinstance(card, dict) else str(card)
+        pos = card.get("position", "") if isinstance(card, dict) else ""
+        desc += f"\n\n**Ball with:** [{'Home' if side else 'Away'}] {nm}" + (f" ({pos})" if pos else "")
+    e = discord.Embed(title=f"{h_rank} {h_name} {hs}-{as_} {a_rank}".strip(),
+                      description=desc, color=C_BLUE)   # always blue side bar
+    if ball and isinstance(ball[1], dict):
+        try:
+            if has_card_image(ball[1]):
+                e.set_thumbnail(url=ball[1]["image"])
+        except Exception:
+            pass
+    def team_block(mention, form, lineup, total):
+        return f"Manager: {mention}\nFormation: {form}\n**Total OVR:** `{total}`"[:1024]
+    e.add_field(name="Home Team", inline=False,
+                value=team_block(h_mention, result["h_form"], result["h_lineup"], result["h_total_ovr"]))
+    gf = _goal_fields(result, upto=minute, final=final)
+    if gf:
+        e.add_field(name="\u200b", value=gf, inline=False)
+    e.add_field(name="Away Team", inline=False,
+                value=team_block(a_mention, result["a_form"], result["a_lineup"], result["a_total_ovr"]))
+    return e
+
+def _goal_min(m: int) -> str:
+    return f"'90+{m - 90}" if m > 90 else f"'{m}"
+
+def _arena_match_embed(result, h_user, a_user, h_mention, a_mention, h_rank, a_rank,
+                       minute, line, hs, as_, ball=None, label="Ranked Arena"):
+    """Arena live card: same layout as the final result card (teams, goals per half), with the live
+    commentary line and 'Ball with' kept. Names are Discord usernames."""
+    sep = "-" * 34
+    desc = f"**Score:** {hs} - {as_}\n\n**{_min_label(minute)}** {line}"
+    if ball:
+        side, card = ball
+        nm  = card.get("name", "?") if isinstance(card, dict) else str(card)
+        pos = card.get("position", "") if isinstance(card, dict) else ""
+        desc += f"\n\n**Ball with:** [{'Home' if side else 'Away'}] {nm}" + (f" ({pos})" if pos else "")
+
+    def side_block(label, mention, rank, form, total, goals):
+        return (f"{label}\nManager: {mention} {rank}\n"
+                f"Formation: {form}\nTotal OVR: {total}\nGoals ⚽ {goals}\n")
+
+    rows = sorted([(m, "Home", n) for m, n in result["h_goals"] if m <= minute] +
+                  [(m, "Away", n) for m, n in result["a_goals"] if m <= minute], key=lambda r: r[0])
+    def half(lo, hi):
+        return "\n".join(f"[{sd}] ⚽ {n} {_goal_min(m)}" for m, sd, n in rows if lo <= m <= hi) or "No goals"
+
+    goals_txt = f"First Half Goals:\n{half(0, 45)}"
+    if minute > 45:
+        goals_txt += f"\n--------Half Time------------\nSecond Half Goals:\n{half(46, 200)}"
+    desc += (f"\n\n{side_block('Home Team', h_mention, h_rank, result['h_form'], result['h_total_ovr'], hs)}{sep}\n"
+             f"{side_block('Away Team', a_mention, a_rank, result['a_form'], result['a_total_ovr'], as_)}{sep}\n"
+             f"{goals_txt}")
+    e = discord.Embed(title=f"{label} ⚽ {h_user} - ⚽ {a_user}", description=desc[:4096], color=C_BLUE)
+    if ball and isinstance(ball[1], dict):
+        try:
+            if has_card_image(ball[1]):
+                e.set_thumbnail(url=ball[1]["image"])
+        except Exception:
+            pass
+    return e
+
+def _min_label(m: int) -> str:
+    return f"90+{m - 90}'" if m > 90 else f"{m}'"
+
+def _match_stats_embed(result) -> discord.Embed:
+    e = discord.Embed(title="📊 Match Stats",
+                      description="Shots · Goals · Passes · Steals · Blocks · Interceptions · 2nd balls",
+                      color=C_BLUE)
+    def block(rows):
+        out = []
+        for pos, name, s_ in rows:
+            out.append(f"**{pos}** {name}\n"
+                       f"↳ `{s_['sht']}` sht · `{s_['gl']}` ⚽ · `{s_['pas']}` pas · `{s_['stl']}` stl\n"
+                       f"↳ `{s_['blk']}` blk · `{s_['int']}` int · `{s_['sb']}` 2nd")
+        return "\n".join(out)[:1024] or "—"
+    e.add_field(name="Home Team", value=block(result["h_stats"]), inline=False)
+    e.add_field(name="Away Team", value=block(result["a_stats"]), inline=False)
+    c, fk = result["corners"], result["fkicks"]
+    e.add_field(name="Set pieces",
+                value=(f"**Corners** — Home `{c[True]}` · Away `{c[False]}`\n"
+                       f"**Free kicks** — Home `{fk[True]}` · Away `{fk[False]}`"), inline=False)
+    return e
+
+class MatchStatsView(discord.ui.View):
+    """'View Match Stats' button under the final result — shows the stats privately."""
+    def __init__(self, result):
+        super().__init__(timeout=1800)
+        self.result = result
+
+    @discord.ui.button(label="View Match Stats", style=discord.ButtonStyle.primary)
+    async def stats_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_message(embed=_match_stats_embed(self.result), ephemeral=True)
+
+async def _arena_live(interaction, result, h_team, a_team, h_name, a_name,
+                      h_mention="", a_mention="", h_rank="", a_rank="", arena_layout=False, label="Ranked Arena"):
+    """Live feed on a fixed schedule: minutes 0–90 are played in ARENA_DURATION seconds (first update
+    after ~3s). Fouls / yellow cards add stoppage time, which plays out after the 90."""
+    import asyncio, random, time
+    f      = ARENA_DURATION / 120
+    added  = result.get("added", 0)
+    first  = sorted((e for e in result["events"] if e[0] <= 45), key=lambda e: e[0])
+    second = sorted((e for e in result["events"] if e[0] > 45),  key=lambda e: e[0])
+
+    sched = [(0.0, 0, f"**{h_team}** vs **{a_team}** — the stadium is rocking! **KICK OFF!**", False, None)]
+    def spread(evs, t0, t1):
+        n = len(evs)
+        for i, (m, line, goal, ish) in enumerate(evs):
+            sched.append((t0 + (t1 - t0) * (i / max(1, n - 1)), m, line, goal, ish))
+    spread(first, 3 * f, 56 * f)
+    sched.append((60 * f, 45, random.choice([
+        "**HALF TIME!** The players head down the tunnel — the managers have plenty to say.",
+        "**HALF TIME!** A breathless first half comes to an end."]), False, None))
+    spread(second, 63 * f, 114 * f)
+    if added:
+        sched.append((117 * f, 90, f"**Added time:** {added} minute{'s' if added != 1 else ''} will be played.", False, None))
+    sched.append((ARENA_DURATION + added * (ARENA_DURATION / 90), 90 + added,
+                  "**FULL TIME!** The referee ends the match!", False, None))
+    sched.sort(key=lambda x: x[0])
+
+    def render(minute, line, h, a, ball):
+        if arena_layout:
+            return _arena_match_embed(result, h_name, a_name, h_mention, a_mention, h_rank, a_rank,
+                                      minute, line, h, a, ball, label)
+        return _match_embed(result, h_team, a_team, h_name, a_name, h_mention, a_mention,
+                            h_rank, a_rank, minute, line, h, a, ball, color=0xFF4757)
+
+    msg = await interaction.followup.send(embed=render(0, sched[0][2], 0, 0, None))
+    start, hs, as_, cur_ball = time.monotonic(), 0, 0, None
+    for t, minute, line, goal, is_home in sched[1:]:
+        await asyncio.sleep(max(0, start + t - time.monotonic()))
+        if "HALF TIME" not in line and "FULL TIME" not in line and "Added time" not in line:
+            cur_ball = result["ball"].get(minute, cur_ball)
+        if goal:
+            hs += bool(is_home); as_ += (not is_home)
+        try:
+            await msg.edit(embed=render(minute, line, hs, as_, cur_ball))
+        except Exception:
+            pass
+    return msg
+
+# ─── /friendly  (was /arena @user) — unranked match against a chosen player ─────────────────
+@tree.command(name="friendly", description="Challenge a player to a friendly match (no ELO, coins or record changes)")
+@app_commands.describe(
+    opponent  = "Player to challenge",
+    your_team = "Your team name (default: My Team)"
+)
+async def slash_friendly(interaction: discord.Interaction, opponent: MemberOrUser, your_team: str = ""):
+    if opponent == interaction.user:
+        await interaction.response.send_message("❌ You can't challenge yourself!", ephemeral=True)
+        return
+    if opponent.bot:
+        await interaction.response.send_message("❌ Can't challenge a bot!", ephemeral=True)
+        return
+
+    await interaction.response.defer()          # answer Discord straight away (the setup below can take a moment)
+
+    h_uid = str(interaction.user.id)
+    a_uid = str(opponent.id)
+    hp    = get_player(h_uid)
+    ap    = get_player(a_uid)
+
+    # Ensure arena_rp field exists
+    if "arena_rp"     not in hp: hp["arena_rp"] = ARENA_START_ELO
+    if "arena_rp"     not in ap: ap["arena_rp"] = ARENA_START_ELO
+    if "arena_wins"   not in hp: hp["arena_wins"] = 0
+    if "arena_wins"   not in ap: ap["arena_wins"] = 0
+    if "arena_losses" not in hp: hp["arena_losses"] = 0
+    if "arena_losses" not in ap: ap["arena_losses"] = 0
+    if "arena_draws"  not in hp: hp["arena_draws"] = 0
+    if "arena_draws"  not in ap: ap["arena_draws"] = 0
+
+    if not hp["teams"]:
+        await interaction.followup.send("❌ You have no teams! Use `/autoteam` or `/createteam` first.", ephemeral=True)
+        return
+    for _pl in (hp, ap):                       # repair old teams so slots match their formation
+        for _t in _pl["teams"].values():
+            _t["slots"] = _fix_team(_t)
+    def _best(pl):
+        return max(pl["teams"], key=lambda n: team_total_ovr(pl["teams"][n], pl))
+    def _arena_pick(pl):                       # saved /arenateam choice, else the strongest team
+        t = pl.get("arena_team")
+        return t if t in pl["teams"] else _best(pl)
+    if not your_team:
+        your_team = _arena_pick(hp)
+    if your_team not in hp["teams"]:
+        await interaction.followup.send(f"❌ Team `{your_team}` not found! Use `/teams` to check.", ephemeral=True)
+        return
+    if not ap["teams"]:
+        await interaction.followup.send(f"❌ **{opponent.display_name}** has no teams yet!", ephemeral=True)
+        return
+
+    away_team_name = _arena_pick(ap)
+    home_team = hp["teams"][your_team]
+    away_team = ap["teams"][away_team_name]
+
+    result  = simulate_match(home_team, away_team, interaction.user.display_name, opponent.display_name, hp=hp, ap=ap)
+
+    # ── Live match feed (~2 min) ──
+    if h_uid in _ARENA_BUSY or a_uid in _ARENA_BUSY:
+        await interaction.followup.send("⏳ One of you is already in a match — wait for it to finish!")
+        return
+    _ARENA_BUSY.update({h_uid, a_uid})
+    live_msg = None
+    try:
+        live_msg = await _arena_live(interaction, result, interaction.user.name, opponent.name,
+                          interaction.user.name, opponent.name,
+                          interaction.user.mention, opponent.mention,
+                          get_rank_info(hp["arena_rp"])["emoji"], get_rank_info(ap["arena_rp"])["emoji"],
+                          arena_layout=True, label="Friendly Match")
+    except Exception as e:
+        print(f"[arena] live feed failed: {type(e).__name__}: {e}")
+    finally:
+        _ARENA_BUSY.discard(h_uid); _ARENA_BUSY.discard(a_uid)
+    try:
+        hp = get_player(h_uid); ap = get_player(a_uid)   # reload fresh after the wait
+        for _p in (hp, ap):
+            for _k in ("arena_rp", "arena_wins", "arena_losses", "arena_draws", "wins", "losses", "draws",
+                       "goals_scored", "goals_conceded", "win_streak", "best_streak", "coins"):
+                _p.setdefault(_k, 0)
+        h_score = result["h_score"]
+        a_score = result["a_score"]
+
+        # ── Rank info before match ──
+        h_rank_before = get_rank_info(hp["arena_rp"])
+        a_rank_before = get_rank_info(ap["arena_rp"])
+
+        # ── Friendly match: nothing ranked changes (no ELO, coins, arena/overall record or streaks) ──
+        h_rp_delta = a_rp_delta = coin_delta = 0
+        if h_score > a_score:
+            winner = interaction.user
+            winner_tag = f"🏆 **{interaction.user.display_name}** wins!"
+            color = 0x2ecc71
+        elif a_score > h_score:
+            winner = opponent
+            winner_tag = f"🏆 **{opponent.display_name}** wins!"
+            color = 0x2ecc71
+        else:
+            winner = None
+            winner_tag = "🤝 Draw!"
+            color = 0xf1c40f
+
+        h_rank_after = h_rank_before                     # unchanged — friendlies never move ELO
+        a_rank_after = a_rank_before
+        h_rank_msg = ""
+
+        h_rank_after = get_rank_info(hp["arena_rp"])
+        a_rank_after = get_rank_info(ap["arena_rp"])
+
+        # ── Result: same single message as /arena (banner on top, result card, stats button) ──
+        h = dict(name=interaction.user.display_name, user=interaction.user.name, mention=interaction.user.mention,
+                 team=your_team, emoji=h_rank_after["emoji"], tag=interaction.user.name,
+                 formation=result.get("h_form"), ovr=result.get("h_total_ovr"))
+        a = dict(name=opponent.display_name, user=opponent.name, mention=opponent.mention,
+                 team=away_team_name, emoji=a_rank_after["emoji"], tag=opponent.name,
+                 formation=result.get("a_form"), ovr=result.get("a_total_ovr"))
+        main_embed = _gl_result_embed(result, h, a, h_score, a_score, "", "Friendly Match  ·  No ELO or coins",
+                                      label="Friendly Match")
+        png = _gl_banner_png(result, h, a, h_score, a_score) if ARENA_SCOREBOARD_IMAGE else None
+        if live_msg is not None:
+            try: await live_msg.delete()
+            except Exception: pass
+        if png:
+            await interaction.followup.send(embed=main_embed, view=MatchStatsView(result),
+                                            file=discord.File(io.BytesIO(png), filename="arena.png"))
+        else:
+            await interaction.followup.send(embed=main_embed, view=MatchStatsView(result))
+    except Exception as e:
+        import traceback; traceback.print_exc()
+        try:
+            await interaction.followup.send(
+                f"⚠️ The match ended but the result couldn't be saved/posted: `{type(e).__name__}: {e}`")
+        except Exception:
+            pass
+
+# ══════════════════════════════════════════════════════════════════════════════
+# ARENA (ranked)  —  /arena : database-based opponents (no live matchmaking)
+#   • You face the SAVED Arena team of another registered player — they never need to be online.
+#   • 3 opponents near your ELO (±100, widening as needed) are offered; Refresh shows new ones.
+#   • The match runs on the existing 5v5 engine with the opponent's saved formation, cards,
+#     playstyles and coaching. Only the challenger's ELO / record changes.
+#   • Each match is written to arena.db (SQLite) under a unique match id, so a reward can never
+#     be paid twice.
+#   • Queued / playing players sit in _ARENA_BUSY, so /friendly and the ranked Arena can't overlap.
+# ══════════════════════════════════════════════════════════════════════════════
+import asyncio as _aio
+import traceback as _tb
+
+
+
+_GL_STAT_KEYS = ("arena_rp", "arena_wins", "arena_losses", "arena_draws", "wins", "losses", "draws",
+                 "goals_scored", "goals_conceded", "win_streak", "best_streak", "coins")
+
+def _gl_prepare(uid: str, wanted: str = "", strict: bool = True):
+    """Fresh player + validated Arena team -> (player, team_name, team, error_text)."""
+    p = get_player(uid)
+    for k in _GL_STAT_KEYS:
+        p.setdefault(k, ARENA_START_ELO if k == "arena_rp" else 0)
+    if not p.get("teams"):
+        return None, "", None, "❌ You have no teams! Use `/autoteam` or `/createteam` first."
+    for t in p["teams"].values():
+        t["slots"] = _fix_team(t)
+    name = wanted
+    if name and name not in p["teams"]:
+        if strict:
+            return None, "", None, f"❌ Team `{name}` not found! Use `/teams` to check."
+        name = ""
+    if not name:
+        t = p.get("arena_team")
+        name = t if t in p["teams"] else max(p["teams"], key=lambda n: team_total_ovr(p["teams"][n], p))
+    team = p["teams"][name]
+    if not any((team.get("slots") or {}).values()):
+        return None, "", None, f"❌ Your team **{name}** has no players — fill it with `/autoteam` or `/setslot`."
+    return p, name, team, None
+
+async def _gl_safe_edit(msg, **kw):
+    if msg is None:
+        return
+    try:
+        await msg.edit(**kw)
+    except Exception:
+        pass
+
+# ── Sending one live feed to one or two channels ─────────────────────────────
+def _gl_chan_id(i):
+    return getattr(i, "channel_id", None) or getattr(getattr(i, "channel", None), "id", None)
+
+class _FeedMsg:
+    def __init__(self, msgs): self.msgs = msgs
+    async def edit(self, **kw):
+        res = await _aio.gather(*[m.edit(**kw) for m in self.msgs], return_exceptions=True)
+        if all(isinstance(r, BaseException) for r in res):
+            raise res[0]
+    async def delete(self):
+        await _aio.gather(*[m.delete() for m in self.msgs], return_exceptions=True)
+
+class _FeedFollowup:
+    def __init__(self, targets): self._t = targets
+    async def send(self, *a, view_factory=None, file_factory=None, **kw):
+        async def one(t):
+            k = dict(kw)
+            if view_factory:
+                k["view"] = view_factory()
+            if file_factory:
+                k["file"] = file_factory()          # a fresh File per channel (a File can only be sent once)
+            return await t.followup.send(*a, **k)
+        res = await _aio.gather(*[one(t) for t in self._t], return_exceptions=True)
+        msgs = [r for r in res if not isinstance(r, BaseException)]
+        if not msgs:
+            raise res[0]
+        return _FeedMsg(msgs)
+
+class _FeedInteraction:
+    """Looks like an Interaction to _arena_live, but posts to every player's channel (deduped)."""
+    def __init__(self, *interactions):
+        seen, targets = set(), []
+        for i in interactions:
+            cid = _gl_chan_id(i)
+            if cid is not None:
+                if cid in seen:
+                    continue
+                seen.add(cid)
+            targets.append(i)
+        self.followup = _FeedFollowup(targets)
+
+# ── Result helpers ───────────────────────────────────────────────────────────
+def _gl_motm(result, hs, as_):
+    if hs > as_:   goals, cards = result["h_goals"], result["h_cards"]
+    elif as_ > hs: goals, cards = result["a_goals"], result["a_cards"]
+    else:          goals, cards = result["h_goals"] + result["a_goals"], result["h_cards"] + result["a_cards"]
+    allc = result["h_cards"] + result["a_cards"]
+    find = lambda n: next((c for c in allc if c.get("name") == n), None)
+    if goals:
+        tally = {}
+        for _, n in goals:
+            tally[n] = tally.get(n, 0) + 1
+        best = max(tally, key=lambda n: (tally[n], (find(n) or {}).get("ovr", 0)))
+        return best, (find(best) or {})
+    if cards:
+        c = max(cards, key=lambda c: c.get("ovr", 0))
+        return c["name"], c
+    return None, None
+
+def _gl_rank_note(before, after) -> str:
+    if after["name"] == before["name"]:
+        return ""
+    if ARENA_RANKS.index(after) > ARENA_RANKS.index(before):
+        return f"\n🎉 **RANK UP!** {before['emoji']} {before['name']} → {after['emoji']} {after['name']}!"
+    return f"\n📉 **RANK DOWN** {before['emoji']} → {after['emoji']} {after['name']}"
+
+def _gl_result_embed(result, h, a, hs, as_, ranked_value, footer, label="Ranked Arena"):
+    """Final Ranked Arena card (banner is posted above it). h / a = dict(name, mention, team, emoji,
+    formation, ovr, [ai])."""
+    winner = h if hs > as_ else a if as_ > hs else None
+    sep = "-" * 34
+
+    def side(label, t, goals):
+        return (f"{label}\nManager: {t['mention']} {t['emoji']}\n"
+                f"Formation: {t.get('formation') or '?'}\nTotal OVR: {t.get('ovr', '?')}\n"
+                f"Goals ⚽ {goals}\n")
+
+    rows = sorted([(m, "Home", n) for m, n in result["h_goals"]] +
+                  [(m, "Away", n) for m, n in result["a_goals"]], key=lambda r: r[0])
+    def half(lo, hi):
+        return "\n".join(f"[{sd}] ⚽ {n} {_goal_min(m)}" for m, sd, n in rows if lo <= m <= hi) or "No goals"
+
+    desc = (f"**Final Score:** {hs} - {as_}\n\n"
+            f"{side('Home Team', h, hs)}{sep}\n"
+            f"{side('Away Team', a, as_)}{sep}\n"
+            f"First Half Goals:\n{half(0, 45)}\n"
+            f"--------Half Time------------\n"
+            f"Second Half Goals:\n{half(46, 200)}\n\n"
+            f"🏆 **Game Ended** 🏆\n"
+            f"*Total Score: {hs}-{as_}*\n"
+            + (f"{winner['mention']}'s Team wins!" if winner else "It's a draw!"))
+    motm, mc = _gl_motm(result, hs, as_)
+    if motm:
+        mc = mc or {}
+        desc += f"\n\n**Man of the Match**: {motm} (Type: {mc.get('position', '?')}, Rank: {mc.get('ovr', '?')})"
+
+    ai = h.get("ai") or a.get("ai")
+    e = discord.Embed(title=f"{'Arena vs AI' if ai else label} ⚽ {h.get('user') or h['team']} - ⚽ {a.get('user') or a['team']}",
+                      description=desc[:4096], color=0x2ecc71 if winner else 0xf1c40f)
+    if motm and mc and has_card_image(mc):
+        e.set_image(url=mc["image"])
+    e.set_footer(text=footer)
+    return e
+
+def _gl_banner_png(result, h, a, hs, as_):
+    """The scoreboard banner (team, #tag, big score, scorers). None if it can't be drawn."""
+    try:
+        return generate_arena_scoreboard(
+            h["team"], h.get("tag", ""), hs, [n for _, n in result["h_goals"]],
+            a["team"], a.get("tag", ""), as_, [n for _, n in result["a_goals"]])
+    except Exception as ex:
+        print(f"[globalarena] scoreboard image failed: {type(ex).__name__}: {ex}")
+        return None
+
+async def _gl_post_result(live, feed, embed, result, png=None):
+    """Replace the live feed with ONE message: banner image on top, result card below (MOTM card at its bottom), stats button."""
+    if live is not None:
+        try:
+            await live.delete()
+        except Exception:
+            pass
+    if png:
+        try:
+            await feed.followup.send(embed=embed, view_factory=lambda: MatchStatsView(result),
+                                     file_factory=lambda: discord.File(io.BytesIO(png), filename="arena.png"))
+            return
+        except Exception as ex:
+            print(f"[globalarena] combined post failed: {type(ex).__name__}: {ex}")
+    await feed.followup.send(embed=embed, view_factory=lambda: MatchStatsView(result))
+
+# ── Queue UI ─────────────────────────────────────────────────────────────────
+# ── PvP match ────────────────────────────────────────────────────────────────
+# ── AI match ─────────────────────────────────────────────────────────────────
+# ─── /arena (ranked queue; was /globalarena) ─────────────────────────────────────────────────────────────
+# ── Database-based opponents ─────────────────────────────────────────────────
+import sqlite3 as _sql
+import bisect as _bisect
+import time as _tm
+from contextlib import closing as _closing
+from collections import deque as _deque
+
+ARENA_DB_FILE        = os.path.join(os.path.dirname(os.path.abspath(DATA_FILE)), "arena.db")
+ARENA_CHOICES        = 3      # opponents offered at once
+ARENA_BASE_RANGE     = 100    # first search window: your ELO ±100
+ARENA_RANGE_STEP     = 100    # window grows by this much until enough opponents are found
+ARENA_POOL_TTL       = 45     # seconds the sorted opponent list is reused (one data-file read per refresh)
+ARENA_RECENT_FOUGHT  = 5      # opponents from your last N matches are skipped
+ARENA_SEEN_MEMORY    = 12     # opponents shown to you recently are skipped on refresh
+ARENA_REFRESH_GAP    = 2.0    # seconds between refreshes
+
+def _arena_db():
+    return _sql.connect(ARENA_DB_FILE, timeout=10)
+
+def _arena_db_init():
+    with _closing(_arena_db()) as con, con:
+        con.execute("""CREATE TABLE IF NOT EXISTS arena_matches(
+            match_id TEXT PRIMARY KEY, ts INTEGER NOT NULL,
+            challenger TEXT NOT NULL, opponent TEXT NOT NULL,
+            challenger_team TEXT, opponent_team TEXT,
+            challenger_elo INTEGER, opponent_elo INTEGER,
+            score_c INTEGER, score_o INTEGER, result TEXT,
+            elo_change INTEGER, elo_after INTEGER, coins INTEGER,
+            opponent_snapshot TEXT)""")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_arena_challenger ON arena_matches(challenger, ts DESC)")
+
+try:
+    _arena_db_init()
+except Exception as _e:
+    print(f"[arena] could not prepare {ARENA_DB_FILE}: {type(_e).__name__}: {_e}")
+
+def _arena_record(row: dict) -> bool:
+    """Write the match to history. False = this match id was already recorded (duplicate -> no rewards)."""
+    cols = ("match_id", "ts", "challenger", "opponent", "challenger_team", "opponent_team", "challenger_elo",
+            "opponent_elo", "score_c", "score_o", "result", "elo_change", "elo_after", "coins", "opponent_snapshot")
+    try:
+        with _closing(_arena_db()) as con, con:
+            con.execute(f"INSERT INTO arena_matches({','.join(cols)}) VALUES({','.join('?' * len(cols))})",
+                        [row[c] for c in cols])
+        return True
+    except _sql.IntegrityError:
+        return False
+
+def _arena_unrecord(match_id: str):
+    try:
+        with _closing(_arena_db()) as con, con:
+            con.execute("DELETE FROM arena_matches WHERE match_id=?", (match_id,))
+    except Exception as ex:
+        print(f"[arena] could not roll back match {match_id}: {type(ex).__name__}: {ex}")
+
+def _arena_recent_opponents(uid: str) -> set:
+    try:
+        with _closing(_arena_db()) as con:
+            cur = con.execute("SELECT opponent FROM arena_matches WHERE challenger=? ORDER BY ts DESC LIMIT ?",
+                              (uid, ARENA_RECENT_FOUGHT))
+            return {r[0] for r in cur.fetchall()}
+    except Exception:
+        return set()
+
+def _arena_team_of(p: dict):
+    """(team_name, team) of a player's saved Arena team if it has a full 5-card lineup, else None."""
+    teams = p.get("teams")
+    if not isinstance(teams, dict) or not teams:
+        return None
+    name = p.get("arena_team")
+    if name not in teams:
+        try:
+            name = max(teams, key=lambda n: team_total_ovr(teams[n], p) if isinstance(teams[n], dict) else -1)
+        except Exception:
+            return None
+    team = teams[name]
+    if not isinstance(team, dict):
+        return None
+    team["slots"] = _fix_team(team, p)            # in-memory only; nothing is saved here
+    if sum(1 for c in team["slots"].values() if c in CARDS) < TEAM_SIZE:
+        return None
+    return name, team
+
+_ARENA_POOL = {"t": 0.0, "rows": [], "elos": []}   # rows sorted by ELO: (elo, uid, team_name, ovr, formation)
+
+def _arena_pool(force: bool = False) -> dict:
+    """Every eligible saved team, sorted by ELO. Rebuilt at most every ARENA_POOL_TTL seconds, so a
+    search is one bisect over a list instead of a scan of the whole player file."""
+    if not force and _tm.time() - _ARENA_POOL["t"] < ARENA_POOL_TTL:
+        return _ARENA_POOL
+    rows = []
+    for uid, p in load_data().items():
+        if not isinstance(p, dict) or _is_banned(uid):
+            continue
+        t = _arena_team_of(p)
+        if t:
+            rows.append((int(p.get("arena_rp", ARENA_START_ELO)), str(uid), t[0],
+                         team_total_ovr(t[1], p), t[1].get("formation", DEFAULT_FORMATION)))
+    rows.sort()
+    _ARENA_POOL.update(t=_tm.time(), rows=rows, elos=[r[0] for r in rows])
+    return _ARENA_POOL
+
+def _arena_pick(uid: str, elo: int, exclude: set, n: int = ARENA_CHOICES) -> list:
+    """n opponents near `elo`: ±100 first, widening by 100 until there are enough. Closer teams are
+    favoured but the pick is randomised so refreshes differ. Never returns `uid` itself."""
+    pool = _arena_pool()
+    rows, elos = pool["rows"], pool["elos"]
+    chosen = []
+
+    def search(skip: set):
+        r = ARENA_BASE_RANGE
+        while True:
+            lo, hi = _bisect.bisect_left(elos, elo - r), _bisect.bisect_right(elos, elo + r)
+            idx = range(lo, hi)
+            if len(idx) > 80:
+                idx = random.sample(idx, 80)
+            cand = [rows[i] for i in idx if rows[i][1] != uid and rows[i][1] not in skip]
+            if len(cand) >= n - len(chosen) or (lo == 0 and hi == len(rows)):
+                return cand
+            r += ARENA_RANGE_STEP
+
+    for skip in (set(exclude), set()):               # 2nd pass only if everyone was recently seen
+        if len(chosen) >= n:
+            break
+        taken = {c["uid"] for c in chosen}
+        cand = sorted(search(skip | taken), key=lambda x: abs(x[0] - elo) + random.uniform(0, 40))
+        for e, ouid, tname, ovr, form in cand:
+            if len(chosen) >= n:
+                break
+            if ouid not in taken:
+                chosen.append(dict(uid=ouid, elo=e, team=tname, ovr=ovr, formation=form))
+    return chosen
+
+_ARENA_SEEN: dict = {}     # uid -> deque of opponents recently shown (memory only)
+
+def _arena_remember(uid: str, opps: list):
+    dq = _ARENA_SEEN.setdefault(uid, _deque(maxlen=ARENA_SEEN_MEMORY))
+    dq.extend(o["uid"] for o in opps)
+
+def _arena_exclusions(uid: str) -> set:
+    return set(_ARENA_SEEN.get(uid, ())) | _arena_recent_opponents(uid)
+
+async def _arena_who(uid: str):
+    """(display name, tag, mention) of a player — works for people the bot has never seen online."""
+    try:
+        u = bot.get_user(int(uid)) or await bot.fetch_user(int(uid))
+        return u.display_name, u.name, f"<@{uid}>"
+    except Exception:
+        return f"Player {str(uid)[-4:]}", "unknown", f"<@{uid}>"
+
+def _arena_snapshot(team: dict, op: dict) -> str:
+    """What the opponent actually fielded (for the match history)."""
+    try:
+        return json.dumps({"formation": team.get("formation"), "slots": team.get("slots"),
+                           "coaching": (op.get("coaching") or {}).get("active"),
+                           "playstyles": op.get("playstyles") or {}}, default=str)[:4000]
+    except Exception:
+        return "{}"
+
+async def _arena_run_match(interaction, uid, wanted, match_id, cand, who):
+    """Simulate vs the opponent's LATEST saved team, update only the challenger, store the history row."""
+    feed = _FeedInteraction(interaction)
+    ouid = cand["uid"]
+    oname, otag, omention = who
+    _ARENA_BUSY.add(uid)
+    try:
+        p, tname, team, err = _gl_prepare(uid, wanted, strict=False)
+        if err:
+            await feed.followup.send(content=err)
+            return
+        op = load_data().get(ouid)                       # fresh read — never creates a record
+        ot = _arena_team_of(op) if isinstance(op, dict) and not _is_banned(ouid) else None
+        if not ot:
+            await feed.followup.send(content=f"⚠️ **{oname}** no longer has a valid Arena team. Use `/arena` for new opponents.")
+            return
+        otname, oteam = ot
+        user = interaction.user
+        result = simulate_match(team, oteam, user.display_name, oname, hp=p, ap=op)
+
+        live = None
+        try:
+            live = await _arena_live(feed, result, user.name, otag, user.name, otag,
+                                     user.mention, omention,
+                                     get_rank_info(p["arena_rp"])["emoji"],
+                                     get_rank_info(op.get("arena_rp", ARENA_START_ELO))["emoji"],
+                                     arena_layout=True)
+        except Exception as e:
+            print(f"[arena] live feed failed: {type(e).__name__}: {e}")
+
+        # reload fresh, apply, save (no awaits in between)
+        hp = get_player(uid)
+        for k in _GL_STAT_KEYS:
+            hp.setdefault(k, ARENA_START_ELO if k == "arena_rp" else 0)
+        opp_now = load_data().get(ouid)
+        opp_elo = int(opp_now.get("arena_rp", ARENA_START_ELO)) if isinstance(opp_now, dict) else cand["elo"]
+        hs, as_ = result["h_score"], result["a_score"]
+        before = hp["arena_rp"]
+        rb = get_rank_info(before)
+        score = 1 if hs > as_ else 0 if hs < as_ else 0.5
+        after = max(0, before + elo_delta(before, opp_elo, score))
+        change = after - before
+        coins = rb["coin_win"] if score == 1 else 0
+
+        claimed = _arena_record(dict(
+            match_id=match_id, ts=int(_tm.time()), challenger=uid, opponent=ouid,
+            challenger_team=tname, opponent_team=otname, challenger_elo=before, opponent_elo=opp_elo,
+            score_c=hs, score_o=as_, result="win" if score == 1 else "loss" if score == 0 else "draw",
+            elo_change=change, elo_after=after, coins=coins, opponent_snapshot=_arena_snapshot(oteam, op)))
+        if not claimed:
+            await feed.followup.send(content="⚠️ This match was already counted — no rewards were paid twice.")
+            return
+        try:
+            if score == 1:
+                hp["coins"] += coins
+                hp["arena_wins"] += 1; hp["wins"] += 1
+                hp["win_streak"] += 1; hp["best_streak"] = max(hp["best_streak"], hp["win_streak"])
+            elif score == 0:
+                hp["arena_losses"] += 1; hp["losses"] += 1; hp["win_streak"] = 0
+            else:
+                hp["arena_draws"] += 1; hp["draws"] += 1
+            hp["arena_rp"] = after
+            hp["arena_peak"] = max(int(hp.get("arena_peak", before)), after)
+            hp["goals_scored"] += hs; hp["goals_conceded"] += as_
+            save_player(uid, hp)
+        except Exception:
+            _arena_unrecord(match_id)
+            raise
+        ra = get_rank_info(after)
+
+        sg = lambda d: f"{'+' if d >= 0 else ''}{d} ELO"
+        ranked = (f"**{user.name}**: {ra['name']} · {after} ELO ({sg(change)}){_gl_rank_note(rb, ra)}\n"
+                  f"Highest ELO: `{hp['arena_peak']}`  ·  *{otag}'s ELO is unaffected.*")
+        h = dict(name=user.display_name, user=user.name, mention=user.mention, team=tname, emoji=ra["emoji"], tag=user.name,
+                 formation=team.get("formation", DEFAULT_FORMATION), ovr=team_total_ovr(team, hp))
+        a = dict(name=oname, user=otag, mention=omention, team=otname, emoji=get_rank_info(opp_elo)["emoji"], tag=otag,
+                 formation=oteam.get("formation", DEFAULT_FORMATION), ovr=team_total_ovr(oteam, op))
+        footer = "Arena  ·  " + (f"+{coins} coins for the win" if coins else "No coins — " + ("Draw" if score == .5 else "Loss"))
+        emb = _gl_result_embed(result, h, a, hs, as_, ranked, footer)
+        await _gl_post_result(live, feed, emb, result, _gl_banner_png(result, h, a, hs, as_))
+    except Exception as e:
+        _tb.print_exc()
+        try:
+            await feed.followup.send(content=f"⚠️ The Arena match couldn't be completed: `{type(e).__name__}: {e}`")
+        except Exception:
+            pass
+    finally:
+        _ARENA_BUSY.discard(uid)
+
+@tree.command(name="arena", description="Ranked Arena — the bot auto-matches you with a saved team near your ELO")
+@app_commands.describe(your_team="Your team name (default: your Arena team)")
+async def slash_globalarena(interaction: discord.Interaction, your_team: str = ""):
+    await interaction.response.defer()
+    uid = str(interaction.user.id)
+    if uid in _ARENA_BUSY:
+        await interaction.followup.send("⏳ You're already in a match — wait for it to finish!", ephemeral=True)
+        return
+    p, tname, team, err = _gl_prepare(uid, your_team)
+    if err:
+        await interaction.followup.send(err, ephemeral=True)
+        return
+    team["slots"] = _fix_team(team, p)
+    if sum(1 for c in team["slots"].values() if c in CARDS) < TEAM_SIZE:
+        await interaction.followup.send(f"❌ **{tname}** needs a full lineup of {TEAM_SIZE} cards for the Arena — "
+                                        f"fill it with `/autoteam` or `/setslot`.", ephemeral=True)
+        return
+    try:
+        opps = _arena_pick(uid, p["arena_rp"], _arena_exclusions(uid), n=1)
+    except Exception as e:
+        _tb.print_exc()
+        await interaction.followup.send(f"⚠️ Couldn't look up opponents: `{type(e).__name__}: {e}`")
+        return
+    if not opps:
+        await interaction.followup.send(embed=discord.Embed(
+            title="🏟️ No opponents yet",
+            description=("No other player has a full Arena team saved yet. As soon as someone builds one "
+                         "(`/autoteam`), they'll show up here — they don't need to be online."),
+            color=C_GRAY))
+        return
+    _arena_remember(uid, opps)
+    opp = opps[0]
+    who = await _arena_who(opp["uid"])
+    await _arena_run_match(interaction, uid, tname, uuid.uuid4().hex, opp, who)
+
+# ─── /coaching ────────────────────────────────────────────────────────────────
+coaching_group = app_commands.Group(name="coaching", description="Arena coaching: small stat buffs for your team")
+
+def _coaching_embed(p: dict) -> discord.Embed:
+    c = p.setdefault("coaching", coach_default())
+    pid = str(c.get("active", "1")); pre = c["presets"].get(pid, {})
+    lvl = int(c.get("level", 1))
+    emb = discord.Embed(title="🧠 Coaching", color=0x3498DB,
+                        description=f"Level **{lvl}/{COACH_MAX_LEVEL}** · Preset slots **{c.get('slots', 1)}/{COACH_MAX_SLOTS}** · "
+                                    f"Points **{coach_spent(pre)}/{coach_points_cap(lvl)}** · Active preset **{pid}**")
+    for k in COACH_CATS:
+        pts = int(pre.get(k, 0))
+        emb.add_field(name=COACH_LABEL[k], value=f"{pts}/{COACH_MAX_POINTS} → **+{pts * COACH_PER_POINT[k]:g}**", inline=True)
+    nxt = coach_upgrade_cost(lvl)
+    emb.add_field(name="Next upgrade", value=("Max level" if nxt is None else f"{nxt:,} coins · `/coaching upgrade`"), inline=False)
+    emb.set_footer(text="Coaching gives small buffs only; card stats and OVR always matter most.")
+    return emb
+
+@coaching_group.command(name="view", description="View your coaching setup")
+async def coaching_view(interaction: discord.Interaction):
+    p = get_player(str(interaction.user.id))
+    await interaction.response.send_message(embed=_coaching_embed(p), ephemeral=True)
+
+@coaching_group.command(name="allocate", description="Add or remove points in a coaching category")
+@app_commands.choices(category=[app_commands.Choice(name=COACH_LABEL[k], value=k) for k in COACH_CATS])
+async def coaching_allocate(interaction: discord.Interaction, category: app_commands.Choice[str], points: int):
+    uid = str(interaction.user.id); p = get_player(uid)
+    ok, msg = coach_allocate(p, category.value, points)
+    if ok:
+        save_player(uid, p)
+    await interaction.response.send_message(("✅ " if ok else "❌ ") + msg, ephemeral=True)
+
+@coaching_group.command(name="unlock-slot", description="Unlock another coaching preset slot")
+async def coaching_unlock(interaction: discord.Interaction):
+    uid = str(interaction.user.id); p = get_player(uid)
+    ok, msg = coach_unlock_slot(p)
+    if ok:
+        save_player(uid, p)
+    await interaction.response.send_message(("✅ " if ok else "❌ ") + msg, ephemeral=True)
+
+@coaching_group.command(name="upgrade", description="Spend coins to raise your coaching level (+1 point per level)")
+@app_commands.describe(amount="How many levels, or 'all' to upgrade as far as you can afford (default 1)")
+async def coaching_upgrade_cmd(interaction: discord.Interaction, amount: str = "1"):
+    uid = str(interaction.user.id); p = get_player(uid)
+    ok, msg = coach_upgrade(p, amount)
+    if ok:
+        save_player(uid, p)
+    await interaction.response.send_message(("✅ " if ok else "❌ ") + msg, ephemeral=True)
+
+tree.add_command(coaching_group)
+
+# ─── /seasonrewards ──────────────────────────────────────────────────────────
+@tree.command(name="seasonrewards", description="View the Arena Season end rewards for each rank")
+async def slash_seasonrewards(interaction: discord.Interaction):
+    rank_lines = []
+    for rank in ARENA_RANKS:
+        name      = rank["name"]
+        reward    = SEASON_REWARDS.get(name, {})
+        coins     = reward.get("coins", 0)
+        frame     = reward.get("frame")
+        frame_str = f"\n  ┗ {frame}" if frame else ""
+        rank_lines.append(f"{rank['emoji']} **{name}**  —  **{coins:,}** {COIN}{frame_str}")
+
+    embed = discord.Embed(
+        title="🏆  Season Rewards",
+        description=(
+            f"*Rewards are distributed to **all players** at the end of each season.*\n"
+            f"*Your rank at season end determines your prize.*\n"
+            ""
+        ),
+        color=0x7B2FBE
+    )
+    embed.add_field(name="Rank Rewards", value="\n".join(rank_lines), inline=False)
+    embed.add_field(
+        name="📌 Notes",
+        value=(
+            "• Season end is announced by the server owner\n"
+            "• After rewards, all ELO resets to 100\n"
+            "• Supreme & Egoist receive an exclusive **Icon Frame** badge\n"
+            "• Frames are shown in your `/stats`"
+        ),
+        inline=False
+    )
+    embed.set_footer(text="Blue Lock TCG  ·  Climb the ranks before the season ends!")
+    await interaction.response.send_message(embed=embed)
+# ─── /seasonend  (OWNER ONLY) ─────────────────────────────────────────────────
+@tree.command(name="seasonend", description="[OWNER] End the current season — distribute rewards and reset all ELO")
+async def slash_seasonend(interaction: discord.Interaction):
+    if interaction.user.id not in OWNER_IDS:
+        await interaction.response.send_message("❌ Owner only command!", ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=False)
+
+    data = load_data()
+    if not data:
+        await interaction.followup.send("❌ No player data found.", ephemeral=True)
+        return
+
+    tally  = {r["name"]: [] for r in ARENA_RANKS}
+    frames = []
+
+    for uid, p in data.items():
+        rp     = p.get("arena_rp", ARENA_START_ELO)
+        rank   = get_rank_info(rp)
+        reward = SEASON_REWARDS.get(rank["name"], {"coins": 0, "frame": None})
+
+        p["coins"] = p.get("coins", 0) + reward["coins"]
+
+        if reward["frame"]:
+            if "frames" not in p:
+                p["frames"] = []
+            if reward["frame"] not in p["frames"]:
+                p["frames"].append(reward["frame"])
+            frames.append((uid, rp, rank["name"], reward["frame"]))
+
+        tally[rank["name"]].append(uid)
+        p["arena_rp"]     = ARENA_START_ELO
+        p["arena_wins"]   = 0
+        p["arena_losses"] = 0
+        p["arena_draws"]  = 0
+
+    save_data(data)
+
+    embed = discord.Embed(
+        title="🏆  Season Over — Rewards Sent!",
+        description=(
+            f"*The season has ended. All players have received their rewards.*\n"
+            f"*Arena ELO has been reset. The climb starts again!*\n"
+            ""
+        ),
+        color=0xFFD700
+    )
+
+    for rank in ARENA_RANKS:
+        name      = rank["name"]
+        players   = tally[name]
+        reward    = SEASON_REWARDS.get(name, {})
+        coins     = reward.get("coins", 0)
+        frame     = reward.get("frame", "")
+        frame_str = f"  +  {frame}" if frame else ""
+        embed.add_field(
+            name=f"{rank['emoji']} {name}  ({len(players)} players)",
+            value=f"**{coins:,}** {COIN} each{frame_str}",
+            inline=True
+        )
+
+    if frames:
+        frame_lines = "\n".join(f"<@{uid}> ({rname}) — {fr}" for uid, rp, rname, fr in frames[:10])
+        embed.add_field(name="🖼️ Frame Recipients", value=frame_lines[:1020], inline=False)
+
+    embed.set_footer(text=f"Season ended by {interaction.user.display_name}  ·  Blue Lock TCG")
+    await interaction.followup.send(embed=embed)
+# ─── /stats ───────────────────────────────────────────────────────────────────
+def _manager_stats_embed(target, data: dict) -> "discord.Embed":
+    """The /stats manager-profile embed (also used by the profile card's Stats button)."""
+    uid = str(target.id)
+    p = data[uid]
+
+    rp    = p.get("arena_rp", ARENA_START_ELO)
+    rank  = get_rank_info(rp)
+    nxt   = get_next_rank(rp)
+    wins, losses, draws = p.get("wins", 0), p.get("losses", 0), p.get("draws", 0)
+    total = wins + losses + draws
+    rate  = round(wins / total * 100, 1) if total else 0.0
+
+    # leaderboard position by ELO (ties broken by arena wins)
+    def _rk(pp): return (pp.get("arena_rp", ARENA_START_ELO), pp.get("arena_wins", 0))
+    if total:
+        pos = 1 + sum(1 for u, pp in data.items() if u != uid and isinstance(pp, dict) and _rk(pp) > _rk(p))
+        ranking = f"#{pos}"
+    else:
+        ranking = "Unranked"
+
+    club   = _club_name_of(uid) or p.get("club_name") or f"{target.display_name} FC"
+    cards  = [c for c in p.get("cards", []) if c in CARDS]
+    best   = max((c for c in set(cards) if has_card_image(CARDS[c])),
+                 key=lambda c: get_card_ovr(p, c), default=None)
+    pts_line = f"`{rp}` pts" + (f"  ·  next: {nxt['emoji']} **{nxt['name']}** at `{nxt['min_rp']}`" if nxt else "  ·  **MAX RANK**")
+
+    embed = discord.Embed(
+        title=f"👤 {target.display_name}'s Profile",
+        description=(f"{rank['emoji']} **{rank['name']}**  ·  `{rp}` ELO\n"
+                     f"🏟️ {club}\n"
+                     f"🏆 Ranking: **{ranking}**"),
+        color=C_BLUE)
+    embed.set_thumbnail(url=target.display_avatar.url)
+
+    embed.add_field(name=f"{COIN} Coins", value=f"{p.get('coins', 0):,}", inline=False)
+    embed.add_field(name=f"{CARDS_EMOJI} Cards Owned",
+                    value=f"{len(cards)}  ·  {len(set(cards))} unique", inline=False)
+
+    if p.get("frames"):
+        embed.add_field(name="Season Frames", value="  ".join(p["frames"]), inline=False)
+    if best is not None:
+        _bsid = next((sid for sid, cid in p.get("copies", {}).items() if cid == best), None)
+        embed.add_field(name="🌟 Showcased Card",
+                        value=(f"{CARDS[best]['name']} - "
+                               f"{get_card_ovr(p, best)} OVR ({CARDS[best]['position']})"
+                               + (f" ID: `{_bsid}`" if _bsid else "")), inline=False)
+        embed.set_image(url=CARDS[best]["image"])
+    embed.set_footer(text="Blue Lock TCG  ·  /setclub to rename your club  ·  /seasonrewards for season prizes")
+    return embed
+
+@tree.command(name="stats", description="View a manager profile")
+@app_commands.describe(member="Player to view (leave blank for yourself)")
+async def slash_stats(interaction: discord.Interaction, member: MemberOrUser = None):
+    target = member or interaction.user
+    uid    = str(target.id)
+    data   = load_data()
+    if uid not in data:
+        await interaction.response.send_message(
+            "❌ That player hasn't started yet." if member else "Use `/start` first!", ephemeral=True)
+        return
+    await interaction.response.send_message(embed=_manager_stats_embed(target, data))
+
+# ─── Clubs (core): create · invite / join · leave · kick · info ──────────────────────────────────
+CLUBS_FILE      = "clubs.json"
+CLUB_MAX        = 15              # members per club
+CLUB_COOLDOWN   = 72 * 3600       # leaving or being kicked: 72h before you can join another club
+CLUB_INVITE_TTL = 24 * 3600       # invites expire after 24h
+import time as _club_time
+
+def load_clubs() -> dict:
+    if os.path.exists(CLUBS_FILE):
+        with open(CLUBS_FILE, "r") as f:
+            return json.load(f)
+    return {}
+
+def save_clubs(c: dict):
+    _atomic_dump(CLUBS_FILE, c)
+
+def _club_key(name: str) -> str:
+    return " ".join(str(name).lower().split())
+
+def _club_find(clubs: dict, uid: str):
+    """(key, club) of the club this player is in, or (None, None)."""
+    for key, c in clubs.items():
+        if uid in c.get("members", []):
+            return key, c
+    return None, None
+
+def _club_name_of(uid) -> str:
+    """Name of the real club this player belongs to ('' if none)."""
+    try:
+        return _club_find(load_clubs(), str(uid))[1]["name"]
+    except Exception:
+        return ""
+
+def _club_wait(sec: int) -> str:
+    h, m = divmod(max(0, int(sec)) // 60, 60)
+    return f"{h}h {m:02d}m"
+
+def _club_cd_left(p: dict) -> int:
+    return max(0, int(p.get("club_cd", 0) - _club_time.time()))
+
+def _club_create(uid: str, name: str):
+    """Returns an error string, or None on success."""
+    name = " ".join(str(name).split())
+    if not 3 <= len(name) <= 24:
+        return "❌ Club names must be 3–24 characters."
+    if "@" in name or "`" in name:
+        return "❌ Club names can't contain `@` or backticks."
+    if uid not in load_data():
+        return "Use `/start` first!"
+    clubs = load_clubs()
+    if _club_find(clubs, uid)[0]:
+        return "❌ You're already in a club — use `/clubleave` first."
+    left = _club_cd_left(get_player(uid))
+    if left:
+        return f"❌ You left or were removed from a club recently. You can join or create one in **{_club_wait(left)}**."
+    key = _club_key(name)
+    if key in clubs:
+        return f"❌ A club called **{clubs[key]['name']}** already exists."
+    clubs[key] = {"name": name, "captain": uid, "members": [uid], "created": int(_club_time.time()),
+                  "invites": {}, "lock_until": 0}
+    save_clubs(clubs)
+    return None
+
+def _club_invite(uid: str, target: str):
+    """Captain invites a player. Returns (error or None, club name)."""
+    clubs = load_clubs()
+    key, c = _club_find(clubs, uid)
+    if not c:
+        return "❌ You're not in a club. Create one with `/clubcreate`.", ""
+    if c["captain"] != uid:
+        return "❌ Only the captain can invite players.", ""
+    if target == uid:
+        return "❌ You're already in your club.", ""
+    if target not in load_data():
+        return "❌ That player hasn't started yet.", ""
+    if _club_find(clubs, target)[0]:
+        return "❌ That player is already in a club.", ""
+    if len(c["members"]) >= CLUB_MAX:
+        return f"❌ Your club is full ({CLUB_MAX}/{CLUB_MAX}).", ""
+    now = _club_time.time()
+    if c.get("lock_until", 0) > now:
+        return f"❌ After removing a member your club must wait **{_club_wait(c['lock_until'] - now)}** before recruiting.", ""
+    c["invites"] = {u: t for u, t in c.get("invites", {}).items() if t > now}     # drop expired
+    c["invites"][target] = int(now + CLUB_INVITE_TTL)
+    save_clubs(clubs)
+    return None, c["name"]
+
+def _club_join(uid: str, club_name: str):
+    """Accept an invite. Returns (error or None, club name)."""
+    clubs = load_clubs()
+    key = _club_key(club_name)
+    c = clubs.get(key)
+    now = _club_time.time()
+    if _club_find(clubs, uid)[0]:
+        return "❌ You're already in a club — use `/clubleave` first.", ""
+    if not c or c.get("invites", {}).get(uid, 0) <= now:
+        return "❌ You don't have a valid invite from that club (invites last 24h).", ""
+    left = _club_cd_left(get_player(uid))
+    if left:
+        return f"❌ You can join a new club in **{_club_wait(left)}**.", ""
+    if len(c["members"]) >= CLUB_MAX:
+        return f"❌ **{c['name']}** is full ({CLUB_MAX}/{CLUB_MAX}).", ""
+    if c.get("lock_until", 0) > now:
+        return f"❌ **{c['name']}** can't recruit for another **{_club_wait(c['lock_until'] - now)}**.", ""
+    c["members"].append(uid)
+    c["invites"].pop(uid, None)
+    save_clubs(clubs)
+    return None, c["name"]
+
+def _club_decline(uid: str, club_name: str):
+    clubs = load_clubs()
+    c = clubs.get(_club_key(club_name))
+    if c and c.get("invites", {}).pop(uid, None) is not None:
+        save_clubs(clubs)
+
+def _club_start_cooldown(uid: str):
+    p = get_player(uid)
+    p["club_cd"] = int(_club_time.time() + CLUB_COOLDOWN)
+    save_player(uid, p)
+
+def _club_leave(uid: str):
+    """Returns (error or None, club name, new captain uid or None, disbanded?)."""
+    clubs = load_clubs()
+    key, c = _club_find(clubs, uid)
+    if not c:
+        return "❌ You're not in a club.", "", None, False
+    c["members"].remove(uid)
+    new_cap, disbanded = None, False
+    if not c["members"]:
+        del clubs[key]; disbanded = True
+    elif c["captain"] == uid:
+        c["captain"] = new_cap = c["members"][0]            # longest-serving member takes over
+    save_clubs(clubs)
+    _club_start_cooldown(uid)
+    return None, c["name"], new_cap, disbanded
+
+def _club_kick(uid: str, target: str):
+    """Captain removes a member. Returns (error or None, club name)."""
+    clubs = load_clubs()
+    key, c = _club_find(clubs, uid)
+    if not c:
+        return "❌ You're not in a club.", ""
+    if c["captain"] != uid:
+        return "❌ Only the captain can remove players.", ""
+    if target == uid:
+        return "❌ You can't kick yourself — use `/clubleave`.", ""
+    if target not in c["members"]:
+        return "❌ That player isn't in your club.", ""
+    c["members"].remove(target)
+    c["lock_until"] = int(_club_time.time() + CLUB_COOLDOWN)   # club can't recruit for 72h after a removal
+    save_clubs(clubs)
+    _club_start_cooldown(target)
+    return None, c["name"]
+
+def _club_embed(c: dict, guild=None) -> "discord.Embed":
+    now = _club_time.time()
+    lines = [f"{'👑' if m == c['captain'] else '▫️'} <@{m}>" + ("  · Captain" if m == c["captain"] else "") for m in
+             sorted(c["members"], key=lambda m: m != c["captain"])]
+    emb = discord.Embed(title=f"🏟️ {c['name']}", color=C_BLUE,
+                        description="\n".join(lines) or "No members")
+    emb.add_field(name="Members", value=f"{len(c['members'])} / {CLUB_MAX}", inline=True)
+    emb.add_field(name="Founded", value=f"<t:{c.get('created', int(now))}:D>", inline=True)
+    if c.get("lock_until", 0) > now:
+        emb.add_field(name="Recruiting", value=f"🔒 locked for {_club_wait(c['lock_until'] - now)}", inline=True)
+    emb.set_footer(text="Blue Lock TCG  ·  /clubinvite · /clubjoin · /clubleave · /clubkick")
+    return emb
+
+class ClubInviteView(discord.ui.View):
+    """Join / Decline buttons under an invite (the invited player only). /clubjoin works too."""
+    def __init__(self, invitee_id: int, club_name: str):
+        super().__init__(timeout=1800)
+        self.invitee_id, self.club_name = invitee_id, club_name
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.invitee_id:
+            await interaction.response.send_message("This invite isn't for you.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Join", emoji="✅", style=discord.ButtonStyle.success)
+    async def b_join(self, interaction: discord.Interaction, button: discord.ui.Button):
+        err, name = _club_join(str(interaction.user.id), self.club_name)
+        if err:
+            await interaction.response.send_message(err, ephemeral=True)
+            return
+        self.stop()
+        await interaction.response.edit_message(content=f"✅ <@{interaction.user.id}> joined **{name}**!", view=None)
+
+    @discord.ui.button(label="Decline", emoji="✖️", style=discord.ButtonStyle.secondary)
+    async def b_decline(self, interaction: discord.Interaction, button: discord.ui.Button):
+        _club_decline(str(interaction.user.id), self.club_name)
+        self.stop()
+        await interaction.response.edit_message(content=f"✖️ Invite to **{self.club_name}** declined.", view=None)
+
+@tree.command(name="clubcreate", description="Found a new club and become its captain")
+@app_commands.describe(name="Club name (3-24 characters)")
+async def slash_clubcreate(interaction: discord.Interaction, name: str):
+    err = _club_create(str(interaction.user.id), name)
+    if err:
+        await interaction.response.send_message(err, ephemeral=True)
+        return
+    await interaction.response.send_message(
+        f"🏟️ **{' '.join(name.split())}** is founded — you're the captain! Recruit with `/clubinvite @player` (up to {CLUB_MAX} players).")
+
+@tree.command(name="clubinvite", description="Captain: invite a player to your club")
+@app_commands.describe(member="Player to invite")
+async def slash_clubinvite(interaction: discord.Interaction, member: MemberOrUser):
+    if getattr(member, "bot", False):
+        await interaction.response.send_message("❌ Bots can't join clubs.", ephemeral=True)
+        return
+    err, cname = _club_invite(str(interaction.user.id), str(member.id))
+    if err:
+        await interaction.response.send_message(err, ephemeral=True)
+        return
+    await interaction.response.send_message(
+        f"📨 <@{member.id}> — you've been invited to **{cname}** by <@{interaction.user.id}>!\n"
+        f"Press **Join** or use `/clubjoin {cname}` within 24h.", view=ClubInviteView(member.id, cname))
+
+@tree.command(name="clubjoin", description="Join a club you've been invited to")
+@app_commands.describe(club="Name of the club that invited you")
+async def slash_clubjoin(interaction: discord.Interaction, club: str):
+    err, name = _club_join(str(interaction.user.id), club)
+    if err:
+        await interaction.response.send_message(err, ephemeral=True)
+        return
+    await interaction.response.send_message(f"✅ <@{interaction.user.id}> joined **{name}**!")
+
+@tree.command(name="clubleave", description="Leave your club (72h wait before joining another)")
+async def slash_clubleave(interaction: discord.Interaction):
+    err, name, new_cap, disbanded = _club_leave(str(interaction.user.id))
+    if err:
+        await interaction.response.send_message(err, ephemeral=True)
+        return
+    extra = " The club was disbanded." if disbanded else (f" <@{new_cap}> is the new captain." if new_cap else "")
+    await interaction.response.send_message(
+        f"👋 You left **{name}**.{extra} You can join another club in **72h**.")
+
+@tree.command(name="clubkick", description="Captain: remove a player from your club")
+@app_commands.describe(member="Player to remove")
+async def slash_clubkick(interaction: discord.Interaction, member: MemberOrUser):
+    err, name = _club_kick(str(interaction.user.id), str(member.id))
+    if err:
+        await interaction.response.send_message(err, ephemeral=True)
+        return
+    await interaction.response.send_message(
+        f"🚪 <@{member.id}> was removed from **{name}**. They can join another club in 72h, "
+        f"and your club can't recruit for 72h.")
+
+@tree.command(name="clubinfo", description="Show a player's club (yours by default)")
+@app_commands.describe(member="Player whose club to show")
+async def slash_clubinfo(interaction: discord.Interaction, member: MemberOrUser = None):
+    target = member or interaction.user
+    key, c = _club_find(load_clubs(), str(target.id))
+    if not c:
+        msg = "You're not in a club yet — `/clubcreate <name>` to found one." if target.id == interaction.user.id \
+            else f"{target.display_name} isn't in a club."
+        await interaction.response.send_message(msg, ephemeral=True)
+        return
+    await interaction.response.send_message(embed=_club_embed(c))
+
+# ─── /setclub ─────────────────────────────────────────────────────────────────
+@tree.command(name="setclub", description="Set your club name shown on your profile")
+@app_commands.describe(name="Club name (max 24 characters)")
+async def slash_setclub(interaction: discord.Interaction, name: str):
+    uid = str(interaction.user.id)
+    if uid not in load_data():
+        await interaction.response.send_message("Use `/start` first!", ephemeral=True)
+        return
+    name = " ".join(name.split())[:24]
+    if not name:
+        await interaction.response.send_message("❌ Give your club a name.", ephemeral=True)
+        return
+    p = get_player(uid)
+    p["club_name"] = name
+    save_player(uid, p)
+    await interaction.response.send_message(f"✅ Your club is now **{name}**. Check it with `/stats`.")
+
+# ─── /cardinfo ────────────────────────────────────────────────────────────────
+def _card_value(ovr: int, stars: int = 0) -> int:
+    """Card value from its OVR (table in config.py), +10% per star (display only)."""
+    return round(ovr_base_value(ovr) * (1 + 0.10 * stars))
+
+@tree.command(name="show", description="Show one of your cards (by Collection ID)")
+@app_commands.describe(card_id="Collection ID of your card (see /collection)")
+async def slash_show(interaction: discord.Interaction, card_id: str):
+    uid = str(interaction.user.id)
+    if uid not in load_data():
+        await interaction.response.send_message("Use `/start` first!", ephemeral=True)
+        return
+    p, _ = get_player_copies(uid)
+    hit = _resolve_copy(p, card_id)
+    if not hit:
+        await interaction.response.send_message(f"❌ You don't own a card with ID `{card_id}`. Check `/collection`.", ephemeral=True)
+        return
+    sid, cid = hit
+    card  = CARDS[cid]
+    stars = get_copy_level(p, sid) - 1
+    ovr   = get_copy_ovr(p, sid, cid)
+    value = _card_value(ovr, stars)
+    glyph = "✦" * stars + "✧" * (MAX_STARS - stars)
+    embed = discord.Embed(
+        title=card["name"],
+        description=(f"`Card Value:` {COIN} `{value}`\n"
+                     f"Min: `{round(value * 0.936)}`\n"
+                     f"Max: `{round(value * 1.064)}`\n"
+                     f"{glyph}\n"
+                     f"`OVR: {ovr}`"),
+        color=C_BLUE)
+    set_card_image(embed, card)
+    embed.set_footer(text=f"Collection ID: {sid} | Catalog ID: {cid}")
+    await interaction.response.send_message(embed=embed)
+
+@tree.command(name="cardinfo", description="View details of any card by ID")
+@app_commands.describe(card_id="Card ID (from /cards)")
+async def slash_cardinfo(interaction: discord.Interaction, card_id: int):
+    if card_id not in CARDS:
+        await interaction.response.send_message(f"❌ Card ID `{card_id}` not found.", ephemeral=True)
+        return
+    c = CARDS[card_id]
+    embed = card_embed(c, cid=card_id)
+    if not has_card_image(c):
+        embed.add_field(name="🖼️ Image", value="*No image has been set for this card yet.*", inline=False)
+    await interaction.response.send_message(embed=embed)
+
+# ─── /allcards ────────────────────────────────────────────────────────────────
+@tree.command(name="allcards", description="View all available cards in the game")
+async def slash_allcards(interaction: discord.Interaction):
+    await slash_catalog.callback(interaction)      # same view as /catalog (highest OVR first)
+
+
+# ─── /start ───────────────────────────────────────────────────────────────
+@tree.command(name="start", description="Create your Blue Lock TCG profile")
+async def slash_start(interaction: discord.Interaction):
+    uid = str(interaction.user.id)
+    data = load_data()
+    if uid in data:
+        embed = discord.Embed(title="⚽ Welcome Back!",
+                              description="You already have a Blue Lock TCG profile.\n\nUse `/help` to view all commands.",
+                              color=C_BLUE)
+        embed.add_field(name="💰 Coins", value=f"**{data[uid]['coins']:,}** {COIN}", inline=True)
+        embed.add_field(name=f"{CARDS_EMOJI} Cards", value=f"**{len(data[uid]['cards'])}**", inline=True)
+        if START_IMAGE.startswith("http"):
+            embed.set_image(url=START_IMAGE)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+        return
+    player={
+        "coins": STARTING_COINS,"cards":[],"teams":{},
+        "wins":0,"losses":0,"draws":0,
+        "goals_scored":0,"goals_conceded":0,
+        "last_daily":0,"last_daily_card":0,
+        "last_weekly":0,"last_monthly":0,
+        "pull_count":0,"last_pull_reset":0,
+        "arena_rp":ARENA_START_ELO,"arena_wins":0,"arena_losses":0,"arena_draws":0,
+        "frames":[],"card_levels":{},"novice_packs":5
+    }
+    data[uid]=player
+    save_data(data)
+    embed=discord.Embed(title="⚽ Welcome to Blue Lock TCG!",
+                        description=(
+                            f"**{interaction.user.display_name}**, your journey begins now!\n\n"
+                            "Your goal is to assemble an unbeatable squad using characters inspired by "
+                            "*Blue Lock*. While we strive to remain true to their unique traits and "
+                            "abilities, we'll also make necessary adjustments to ensure a balanced and "
+                            "competitive experience for everyone.\n\n"
+                            "Get ready to engage in exciting matches, enhance your players, and showcase "
+                            "your strategic skills! Let's see if you have what it takes to rise to the top!\n\n"
+                            "We have granted you 5 **Novice Packs** to start your journey. Open them with "
+                            "`/packs` and start building your team!\n\n"
+                            "Happy building, and may your team be victorious! ⚽🏆"
+                        ),
+                        color=C_GREEN)
+    embed.add_field(name="🎁 Starter Rewards",
+                    value=f"**{STARTING_COINS:,}** {COIN}\n🎁 **5 Novice Packs**\n🥉 Bronze Arena Rank",
+                    inline=False)
+    embed.add_field(name="🚀 Next Steps",
+                    value="`/packs`\n`/daily`\n`/dailycard`\n`/pull`\n`/help`",
+                    inline=False)
+    embed.add_field(
+        name="⚠️ Note",
+        value=(
+            "This bot includes the ability to create custom cards for patrons, but to prevent confusion "
+            "we turn off the ability to get custom cards for new users. If you are interested in seeing "
+            "custom cards that may not be related to *Blue Lock* in your collection, ask a server admin."
+        ),
+        inline=False
+    )
+    if START_IMAGE.startswith("http"):
+        embed.set_image(url=START_IMAGE)
+    await interaction.response.send_message(embed=embed)
+
+
+# ─── /help ────────────────────────────────────────────────────────────────────
+_HELP_LINE = "─" * 30
+
+def _help_pages() -> list:
+    """Paged, 'Getting Started' style help. Each page is (title, description)."""
+    pages = [
+        ("🌱  Getting Started",
+         "*Welcome to **Blue Lock TCG** — collect Blue Lock cards, build your team and climb the Arena ranks.*\n"
+         f"{_HELP_LINE}\n\n"
+         "🚀 **First steps**\n"
+         f"1. `/start` — Create your manager profile ({STARTING_COINS:,} starting coins)\n"
+         "2. `/daily` — Claim free coins every 24h (`/dailycard` gives a free card)\n"
+         f"3. `/pull` — Pull a random card for {PULL_COST} coins ({PULL_LIMIT} per 24h)\n"
+         "4. `/autoteam` — Auto-build the strongest team from your cards\n"
+         "5. `/arena` — Fight a ranked Arena match\n"
+         "6. `/profile` — Check your profile, rank and win streak\n\n"
+         "📖 **Key terms**\n"
+         "**Coins** — Currency from daily rewards and Arena wins. Spend it on packs and the market.\n"
+         "**OVR** — A card's overall rating. Your team's Total OVR is the sum of its 5 cards.\n"
+         "**Value** — Every card has a fixed coin value set by its OVR (65 = 300 … 99 = 60,000).\n"
+         "**Formation** — Your team's layout. It sets your attack and defense bonus.\n"
+         "**ELO** — Your Arena rating. Win ranked matches to gain ELO and climb to the next rank (everyone starts at 100).\n"
+         "**Season** — Ranks reset each season and rewards are paid out (`/seasonrewards`)."),
+        ("🏟️  Cards & Team",
+         "🎴 **Cards**\n"
+         "`/cards` — Your card collection\n"
+         "`/collection [@user]` — A player's card collection (pages, best OVR first)\n"
+         "`/cardinfo <id>` — Details of any card  ·  `/allcards` — Every card in the game\n"
+         "`/rankup <id>` — Star up a card with 1 duplicate (max 5★)\n"
+         "`/cardrank <id>` — Check a card's level and boosted OVR\n\n"
+         "⚽ **Your team** *(one team per player)*\n"
+         "`/autoteam` — Auto-build the strongest team from your cards\n"
+         "`/teams` — See & edit your team on the pitch (formation menu + auto-fill)\n"
+         "`/playstyle` — Give your players playstyles (arena only)\n"
+         "`/teamstyle faq` — What every playstyle gives\n"
+         "`/setslot <slot 1-5> <collection id>` — Put a card in a slot, e.g. `/setslot 4 53`\n"
+         "`/formation <name>` — Change your team's formation\n"
+         "`/arenateam` — Choose which team fights in the Arena\n"
+         "`/renameteam <name>` — Change your Arena team's name\n\n"
+         "🏆 **Arena & ranking**\n"
+         "`/arena` — Ranked match vs one of 3 saved opponent teams near your ELO (they needn't be online)\n"
+         "`/friendly @user` — Friendly match vs a chosen player (no ELO or coins)\n"
+         "`/leaderboard` — Leaderboards  ·  `/seasonrewards` — Season rewards\n"
+         "`/stats` — Manager profile  ·  `/setclub <name>` — Name your club label\n"
+         "🏟️ **Clubs**\n"
+         "`/clubcreate <name>` · `/clubinvite @user` · `/clubjoin <club>` · `/clubleave` · `/clubkick @user` · `/clubinfo [@user]`"),
+        ("💰  Economy & Trading",
+         "⏰ **Free rewards**\n"
+         "`/cooldowns` — Check all your cooldowns\n"
+         "`/daily` — Daily coins  ·  `/dailycard` — Daily card\n"
+         "`/weeklyclaim` — Weekly high-OVR card  ·  `/monthlyclaim` — Monthly boosted card\n"
+         "`/redeem <code>` — Redeem a code\n\n"
+         "📦 **Packs & market**\n"
+         "`/buypack` — Buy packs  ·  `/packs` — Open your packs  ·  `/packinfo` — Pack odds\n"
+         "`/market` — Browse the player market\n"
+         "`/list <id>` — List a card  ·  `/delist <id>` — Take it back\n"
+         "`/marketbuy <id>` — Buy a listing  ·  `/mylistings` — Your listings\n\n"
+         "🤝 **Balance & trading**\n"
+         "`/balance` — Your coin balance\n"
+         "`/trade @user <yours> <theirs>` — Send a trade offer (expires in 5 min)\n"
+         "`/mytrades` — Incoming offers  ·  `/accepttrade <id>` — Accept an offer\n"
+         "`/canceltrade <id>` — Cancel an offer you sent"),
+    ]
+    out = []
+    for i, (title, body) in enumerate(pages, 1):
+        e = discord.Embed(title=f"{title} ({i}/{len(pages)})", description=body, color=C_BLUE)
+        e.set_footer(text="Blue Lock TCG")
+        out.append(e)
+    return out
+
+class HelpView(discord.ui.View):
+    def __init__(self, user_id: int, page: int = 0):
+        super().__init__(timeout=180)
+        self.user_id = user_id
+        self.page    = page
+        self.pages   = _help_pages()
+        self.prev_b  = discord.ui.Button(label="◀ Prev", style=discord.ButtonStyle.secondary)
+        self.next_b  = discord.ui.Button(label="Next ▶", style=discord.ButtonStyle.primary)
+        self.prev_b.callback = self._prev
+        self.next_b.callback = self._next
+        self.add_item(self.prev_b)
+        self.add_item(self.next_b)
+        self._sync()
+
+    def _sync(self):
+        self.prev_b.disabled = self.page <= 0
+        self.next_b.disabled = self.page >= len(self.pages) - 1
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("Run `/help` yourself to flip pages.", ephemeral=True)
+            return False
+        return True
+
+    async def _go(self, interaction: discord.Interaction, delta: int):
+        self.page = max(0, min(len(self.pages) - 1, self.page + delta))
+        self._sync()
+        await interaction.response.edit_message(embed=self.pages[self.page], view=self)
+
+    async def _prev(self, interaction: discord.Interaction):
+        await self._go(interaction, -1)
+
+    async def _next(self, interaction: discord.Interaction):
+        await self._go(interaction, +1)
+
+@tree.command(name="help", description="How to play and every Blue Lock Bot command")
+async def slash_help(interaction: discord.Interaction):
+    view = HelpView(interaction.user.id)
+    try:
+        await interaction.response.send_message(embed=view.pages[0], view=view, ephemeral=True)
+    except Exception:
+        await interaction.response.send_message(embed=view.pages[0], ephemeral=True)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# COIN ECONOMY COMMANDS
+# ══════════════════════════════════════════════════════════════════════════════
+
+# ─── /balance ─────────────────────────────────────────────────────────────────
+@tree.command(name="balance", description="Check your coin balance")
+@app_commands.describe(member="Player to check (leave blank for yourself)")
+async def slash_balance(interaction: discord.Interaction, member: MemberOrUser = None):
+    target = member or interaction.user
+    p = get_player(str(target.id))
+    rank = get_rank_info(p.get("arena_rp", ARENA_START_ELO))
+    embed = discord.Embed(title=f"{target.display_name}'s Balance", color=C_BLUE)
+    embed.set_thumbnail(url=target.display_avatar.url)
+    embed.add_field(name="Money", value=f"{COIN} `{p['coins']:,}`", inline=False)
+    embed.add_field(name="ELO", value=f"{rank['emoji']} `{p.get('arena_rp', 0):,}`", inline=False)
+    await interaction.response.send_message(embed=embed)
+
+# ─── /daily ───────────────────────────────────────────────────────────────────
+@tree.command(name="daily", description=f"Claim your daily {DAILY_COINS} coins (every 24 hours)")
+async def slash_daily(interaction: discord.Interaction):
+    import time
+    uid = str(interaction.user.id)
+    p = get_player(uid)
+
+    now = time.time()
+    last = p.get("last_daily", 0)
+    diff = now - last
+    cooldown = 86400  # 24 hours in seconds
+
+    if diff < cooldown:
+        remaining = cooldown - diff
+        hours = int(remaining // 3600)
+        mins  = int((remaining % 3600) // 60)
+        embed_cd = discord.Embed(
+            title="⏰  Daily Already Claimed",
+            description=f"*Rest up, Striker. Your next reward is almost ready.*",
+            color=C_ORANGE
+        )
+        embed_cd.add_field(name="🕐  Time Remaining", value=f"**{hours}h {mins}m**", inline=False)
+        embed_cd.set_footer(text="Blue Lock TCG  ·  Come back soon!")
+        await interaction.response.send_message(embed=embed_cd, ephemeral=True)
+        return
+
+    p["coins"] = p.get("coins", 0) + DAILY_COINS
+    p["last_daily"] = now
+    save_player(uid, p)
+
+    embed = discord.Embed(
+        title="🎁  Daily Reward Claimed!",
+        description=(
+            f"*Your hard work pays off, Striker.*\n"
+            ""
+        ),
+        color=C_ORANGE
+    )
+    embed.add_field(name=f"{COIN}  Coins Received",  value=f"```+{DAILY_COINS:,}```",     inline=True)
+    embed.add_field(name="💰  New Balance",      value=f"```{p['coins']:,}```",        inline=True)
+    embed.add_field(
+        name="⏰  Next Reward",
+        value="Available in **24 hours**",
+        inline=False
+    )
+    embed.set_footer(text="Blue Lock TCG  ·  Stay hungry, keep climbing! ⚽")
+    await interaction.response.send_message(embed=embed)
+
+# ─── /shop ────────────────────────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════
+# MARKET SYSTEM
+# ══════════════════════════════════════════════════════════════════════════════
+# Rules:
+#   • Fixed prices per OVR — set in config.py (OVR_VALUES)
+#   • Max MARKET_MAX active listings per player
+#   • Listings never expire — stay up until bought or delisted
+#   • No listing fee
+#   • Stored in market_listings.json
+
+MARKET_FILE = "market_listings.json"
+MARKET_MAX  = 5    # max active listings per player at once
+
+def load_market() -> dict:
+    if os.path.exists(MARKET_FILE):
+        with open(MARKET_FILE, "r") as f:
+            return json.load(f)
+    return {}
+
+def save_market(m: dict):
+    _atomic_dump(MARKET_FILE, m)
+
+def market_price(card: dict) -> int:
+    """Fixed price decided by the card's OVR — from config OVR_VALUES."""
+    return card_value(card)
+
+# ─── /market ──────────────────────────────────────────────────────────────────
+@tree.command(name="market", description="Browse all cards listed for sale on the player market")
+@app_commands.describe(
+    min_ovr = "Only show cards with at least this OVR (leave blank for all)",
+    sort_by = "Sort order"
+)
+@app_commands.choices(
+    sort_by=[
+        app_commands.Choice(name="OVR: High → Low",   value="ovr_desc"),
+        app_commands.Choice(name="Price: Low → High",  value="price_asc"),
+        app_commands.Choice(name="Price: High → Low",  value="price_desc"),
+        app_commands.Choice(name="Newest first",        value="newest"),
+    ]
+)
+async def slash_market(interaction: discord.Interaction, min_ovr: int = 0, sort_by: str = "ovr_desc"):
+    market   = load_market()
+    listings = list(market.values())
+
+    if min_ovr:
+        listings = [l for l in listings if CARDS.get(l["card_id"], {}).get("ovr", 0) >= min_ovr]
+
+    if sort_by == "price_asc":   listings.sort(key=lambda l: l["price"])
+    elif sort_by == "price_desc": listings.sort(key=lambda l: -l["price"])
+    elif sort_by == "newest":     listings.sort(key=lambda l: -l["listed_at"])
+    else:                         listings.sort(key=lambda l: -CARDS.get(l["card_id"], {}).get("ovr", 0))
+
+    uid = str(interaction.user.id)
+
+    embed = discord.Embed(
+        title="🏪  Player Market",
+        description=(
+            f"*Trade cards with other players at fixed OVR prices.*\n"
+            f"**{len(listings)}** listing(s) active" +
+            (f"  ·  Min OVR: `{min_ovr}`" if min_ovr else "") + "\n"
+            f"` /marketbuy <id> `  to buy  ·  ` /list <card_id> `  to sell"
+        ),
+        color=C_ORANGE
+    )
+
+    if not listings:
+        embed.add_field(
+            name="📭 No listings yet",
+            value="Use `/list <card_id>` to put a card up for sale at its fixed OVR price!",
+            inline=False
+        )
+    else:
+        lines = []
+        for l in listings[:24]:
+            c     = CARDS.get(l["card_id"], {})
+            yours = " *(yours)*" if l["seller_id"] == uid else ""
+            lines.append(
+                f"`#{l['listing_id']}` **{c.get('name','?')}** `{c.get('position','?')}` OVR **{c.get('ovr',0)}** — **{l['price']:,}{COIN}**{yours}\n"
+                f"  ┗ Seller: **{l['seller_name']}**"
+            )
+        chunks, cur = [], ""
+        for line in lines:
+            if len(cur) + len(line) + 1 > 950:
+                chunks.append(cur.rstrip("\n"))
+                cur = ""
+            cur += line + "\n"
+        if cur: chunks.append(cur.rstrip("\n"))
+        for i, chunk in enumerate(chunks):
+            embed.add_field(name="Listings" + (" (cont.)" if i else ""), value=chunk, inline=False)
+
+    embed.set_footer(text=f"Fixed OVR prices  ·  Max {MARKET_MAX} listings per player  ·  Use /mylistings to manage yours")
+    await interaction.response.send_message(embed=embed)
+
+# ─── /list ────────────────────────────────────────────────────────────────────
+@tree.command(name="list", description="Put one of your cards on the market at its fixed OVR price")
+@app_commands.describe(card_id="Card ID to sell (from /cards)")
+async def slash_list(interaction: discord.Interaction, card_id: int):
+    uid = str(interaction.user.id)
+    p   = get_player(uid)
+
+    if card_id not in p["cards"]:
+        await interaction.response.send_message(f"❌ You don't own card ID `{card_id}`!", ephemeral=True)
+        return
+    if card_id not in CARDS:
+        await interaction.response.send_message(f"❌ Card `{card_id}` doesn't exist!", ephemeral=True)
+        return
+
+    market      = load_market()
+    my_listings = [l for l in market.values() if l["seller_id"] == uid]
+
+    if len(my_listings) >= MARKET_MAX:
+        await interaction.response.send_message(
+            f"❌ You already have **{MARKET_MAX}** active listings — your maximum!\n"
+            f"Use `/delist <listing_id>` to remove one first.",
+            ephemeral=True
+        )
+        return
+
+    already = [l for l in market.values() if l["seller_id"] == uid and l["card_id"] == card_id]
+    if already:
+        await interaction.response.send_message(f"❌ Card `{card_id}` is already listed!", ephemeral=True)
+        return
+
+    card  = CARDS[card_id]
+    price = market_price(card)
+
+    import time as t
+    listing_id = f"{uid[:4]}{card_id}{int(t.time()) % 100000}"
+    now        = t.time()
+
+    market[listing_id] = {
+        "listing_id":  listing_id,
+        "seller_id":   uid,
+        "seller_name": interaction.user.display_name,
+        "card_id":     card_id,
+        "price":       price,
+        "listed_at":   now,
+    }
+
+    # Hold card in escrow
+    p["cards"].remove(card_id)
+    save_player(uid, p)
+    save_market(market)
+
+    slots_left  = MARKET_MAX - len(my_listings) - 1
+
+    embed = discord.Embed(
+        title="📋  Card Listed!",
+        description=(
+            f"***{card['name']}** is now on the market.*\n"
+            ""
+        ),
+        color=C_GREEN
+    )
+    set_card_image(embed, card)
+    embed.add_field(name="💰 Fixed Price",    value=f"**{price:,}{COIN}**",     inline=True)
+    embed.add_field(name="🔖 Listing ID",     value=f"`{listing_id}`",           inline=True)
+    embed.add_field(name="📋 Slots Remaining",value=f"**{slots_left}/{MARKET_MAX}**", inline=True)
+    embed.add_field(name="💪 OVR",            value=f"**{card['ovr']}**",       inline=True)
+    embed.set_footer(text="Card held in escrow · Use /delist to cancel and get it back")
+    await interaction.response.send_message(embed=embed)
+
+# ─── /marketbuy ───────────────────────────────────────────────────────────────
+@tree.command(name="marketbuy", description="Buy a card from the player market")
+@app_commands.describe(listing_id="Listing ID from /market")
+async def slash_marketbuy(interaction: discord.Interaction, listing_id: str):
+    uid    = str(interaction.user.id)
+    p      = get_player(uid)
+    market = load_market()
+
+    if listing_id not in market:
+        await interaction.response.send_message("❌ Listing not found — it may have been delisted!", ephemeral=True)
+        return
+
+    listing = market[listing_id]
+
+    if listing["seller_id"] == uid:
+        await interaction.response.send_message("❌ You can't buy your own listing!", ephemeral=True)
+        return
+
+    card_id = listing["card_id"]
+    price   = listing["price"]
+
+    if card_id not in CARDS:
+        await interaction.response.send_message("❌ This card no longer exists in the game!", ephemeral=True)
+        return
+
+    if p["coins"] < price:
+        await interaction.response.send_message(
+            f"❌ Not enough coins! This card costs **{price:,}{COIN}** but you only have **{p['coins']:,}{COIN}**.",
+            ephemeral=True
+        )
+        return
+
+    # Complete purchase — full price goes to seller, no fee
+    p["coins"] -= price
+    p["cards"].append(card_id)
+    save_player(uid, p)
+
+    s_uid = listing["seller_id"]
+    sp    = get_player(s_uid)
+    sp["coins"] = sp.get("coins", 0) + price
+    save_player(s_uid, sp)
+
+    del market[listing_id]
+    save_market(market)
+
+    card = CARDS[card_id]
+    icon = ""
+
+    embed = discord.Embed(
+        title="✅  Purchase Complete!",
+        description=(
+            f"*{icon} **{card['name']}** is now yours, Striker!*\n"
+            ""
+        ),
+        color=C_GREEN
+    )
+    set_card_image(embed, card)
+    embed.add_field(name="💸 You Paid",      value=f"**{price:,}{COIN}**",       inline=True)
+    embed.add_field(name="💰 Your Balance",  value=f"**{p['coins']:,}{COIN}**", inline=True)
+    embed.add_field(name="💪 Card OVR",      value=f"**{card['ovr']}**",         inline=True)
+    embed.set_footer(text="Card added to your collection · Use /cards to view it")
+
+    # DM the seller
+    try:
+        seller_user = await interaction.client.fetch_user(int(s_uid))
+        dm = discord.Embed(
+            title="💰  YOUR CARD SOLD!",
+            description=(
+                f"{icon} **{card['name']}** was bought by **{interaction.user.display_name}**!\n"
+                f"**+{price:,}{COIN}** added to your balance."
+            ),
+            color=C_GREEN
+        )
+        await seller_user.send(embed=dm)
+    except Exception:
+        pass
+
+    await interaction.response.send_message(embed=embed)
+
+# ─── /delist ──────────────────────────────────────────────────────────────────
+@tree.command(name="delist", description="Remove your listing from the market and get your card back")
+@app_commands.describe(listing_id="Listing ID to cancel (from /mylistings)")
+async def slash_delist(interaction: discord.Interaction, listing_id: str):
+    uid    = str(interaction.user.id)
+    market = load_market()
+
+    if listing_id not in market:
+        await interaction.response.send_message("❌ Listing not found!", ephemeral=True)
+        return
+
+    listing = market[listing_id]
+    if listing["seller_id"] != uid:
+        await interaction.response.send_message("❌ That's not your listing!", ephemeral=True)
+        return
+
+    card_id = listing["card_id"]
+    del market[listing_id]
+    save_market(market)
+
+    p = get_player(uid)
+    p["cards"].append(card_id)
+    save_player(uid, p)
+
+    card = CARDS.get(card_id, {})
+    icon = ""
+    embed = discord.Embed(
+        title="↩️  Listing Cancelled",
+        description=f"{icon} **{card.get('name', f'Card {card_id}')}** returned to your collection.",
+        color=C_ORANGE
+    )
+    embed.add_field(name="🔖 Listing ID",  value=f"`{listing_id}`",    inline=True)
+    embed.add_field(name="💰 Was Priced",  value=f"{listing['price']:,}{COIN}", inline=True)
+    embed.set_footer(text="Use /list again to re-list it anytime")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+# ─── /mylistings ──────────────────────────────────────────────────────────────
+@tree.command(name="mylistings", description="View and manage your active market listings")
+async def slash_mylistings(interaction: discord.Interaction):
+    uid    = str(interaction.user.id)
+    market = load_market()
+    mine   = [l for l in market.values() if l["seller_id"] == uid]
+
+    embed = discord.Embed(
+        title="📋  MY MARKET LISTINGS",
+        description=(
+            f"**{len(mine)}/{MARKET_MAX}** listing slots used\n"
+            f"Use `/delist <listing_id>` to cancel a listing"
+        ),
+        color=C_BLUE
+    )
+
+    if not mine:
+        price_lines = "\n".join(
+            f"**OVR {o}** → `{ovr_base_value(o):,}` {COIN}" for o in (65, 75, 85, 90, 95, 99)
+        )
+        embed.add_field(
+            name="📭  No Active Listings",
+            value=(
+                f"*You haven't listed any cards yet.*\n"
+                f"Use ` /list <card_id> ` to sell a card.\n\n"
+                f"**Fixed Prices:**\n{price_lines}"
+            ),
+            inline=False
+        )
+    else:
+        for l in mine:
+            c    = CARDS.get(l["card_id"], {})
+            embed.add_field(
+                name=f"{c.get('name','?')}" ,
+                value=(
+                    f"`{c.get('position','?')}` OVR **{c.get('ovr',0)}** · **{l['price']:,}{COIN}**\n"
+                    f"ID: `{l['listing_id']}` · `/delist {l['listing_id']}` to cancel"
+                ),
+                inline=False
+            )
+
+    embed.set_footer(text=f"Max {MARKET_MAX} listings · Listings stay active until bought or delisted")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TRADE SYSTEM  —  confirmation flow with 5-min expiry
+# ══════════════════════════════════════════════════════════════════════════════
+
+import asyncio
+import time as _time
+
+# Active trade sessions: offer_id -> {offer data + expiry timestamp + message}
+_TRADE_SESSIONS: dict = {}
+TRADE_EXPIRY = 300  # 5 minutes in seconds
+
+def _trade_confirmation_embed(sender_name, receiver_mention, give_card, give_cid, want_card, want_cid, tax, offer_id, expires_at,
+                              give_sid="", want_sid=""):
+    """Build the Trade Confirmation embed matching the screenshot style."""
+    import time as t
+    secs_left = max(0, int(expires_at - t.time()))
+    mins = secs_left // 60
+    secs = secs_left % 60
+
+    give_tag = f"`{give_sid}` · ID {give_cid}" if give_sid else f"ID {give_cid}"
+    want_tag = f"`{want_sid}` · ID {want_cid}" if want_sid else f"ID {want_cid}"
+    embed = discord.Embed(
+        title="Trade Confirmation",
+        description=(
+            f"**@{sender_name}** offers **{give_card['name']}** ({give_tag})\n"
+            f"For **@{receiver_mention}**'s **{want_card['name']}** ({want_tag})\n"
+            f"Trade Balance: **@{sender_name}** will pay **{tax:,}{COIN}** tax\n"
+            ""
+        ),
+        color=C_BLUE
+    )
+
+    # Show the card giving image as main image
+    give_url = give_card.get("image", "")
+    want_url = want_card.get("image", "")
+    if give_url and give_url.startswith("http"):
+        embed.set_image(url=give_url)
+    if want_url and want_url.startswith("http"):
+        embed.set_thumbnail(url=want_url)
+
+    embed.add_field(
+        name="📤 Offering",
+        value=f"**{give_card['name']}**\n`{give_card['position']}`  OVR **{give_card['ovr']}**\n{COIN} {card_value(give_card):,}",
+        inline=True
+    )
+    embed.add_field(
+        name="📥 Requesting",
+        value=f"**{want_card['name']}**\n`{want_card['position']}`  OVR **{want_card['ovr']}**\n{COIN} {card_value(want_card):,}",
+        inline=True
+    )
+    embed.add_field(name="\u200b", value="\u200b", inline=True)
+    embed.add_field(name="🏦 Tax (10%)", value=f"**{tax:,}{COIN}** paid by sender on accept", inline=True)
+    embed.add_field(name="🔖 Trade ID",  value=f"`{offer_id}`", inline=True)
+    embed.set_footer(text=f"⏰ Expires in {mins}m {secs:02}s  ·  Use /accepttrade {offer_id} to accept")
+    return embed
+
+# ─── Trade swap animation (GIF) ───────────────────────────────────────────────
+def _trade_bg(W, H):
+    """Dark stadium backdrop with floodlights, drawn once per GIF."""
+    from PIL import ImageFilter
+    bg = Image.new("RGBA", (W, H))
+    d = ImageDraw.Draw(bg)
+    for y in range(H):
+        t = y / (H - 1)
+        d.line((0, y, W, y), fill=(int(8 + 14 * t), int(14 + 26 * t), int(34 + 52 * t), 255))
+    glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    g = ImageDraw.Draw(glow)
+    for cx in (W * 0.12, W * 0.88):                  # two floodlight banks, 3x3 lamps
+        for r in range(3):
+            for c in range(3):
+                x, y = cx + (c - 1) * 22, H * 0.28 + r * 20
+                g.ellipse((x - 8, y - 8, x + 8, y + 8), fill=(190, 215, 255, 235))
+    halo = glow.filter(ImageFilter.GaussianBlur(9))
+    bg.alpha_composite(halo)
+    bg.alpha_composite(glow)
+    vig = Image.new("L", (W, H), 0)
+    ImageDraw.Draw(vig).ellipse((-W * 0.25, -H * 0.3, W * 1.25, H * 1.3), fill=255)
+    vig = vig.filter(ImageFilter.GaussianBlur(60))
+    dark = Image.new("RGBA", (W, H), (0, 0, 0, 120))
+    dark.putalpha(Image.eval(vig, lambda v: 120 - int(v * 120 / 255)))
+    bg.alpha_composite(dark)
+    return bg
+
+def _trade_sprite(card, art, w, h):
+    """One card as a rounded sprite. Uses the card art; falls back to a text card."""
+    r = max(8, w // 11)
+    body = Image.new("RGBA", (w, h), (22, 26, 40, 255))
+    if art is not None:
+        body = _cover(art, w, h).convert("RGBA")
+    else:
+        d = ImageDraw.Draw(body)
+        nf, nm = _fit_font(d, card["name"], max(14, w // 9), w - 16)
+        d.text((w / 2, h * 0.45), nm, font=nf, fill=(255, 255, 255), anchor="mm")
+        d.text((w / 2, h * 0.58), f"OVR {card['ovr']}  ·  {card['position']}",
+               font=_arena_font(max(12, w // 12), bold=False), fill=(200, 208, 228), anchor="mm")
+    mask = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, w - 1, h - 1), radius=r, fill=255)
+    sp = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    sp.paste(body, (0, 0), mask)
+    ImageDraw.Draw(sp).rounded_rectangle((0, 0, w - 1, h - 1), radius=r, outline=(255, 255, 255, 150), width=2)
+    return sp
+
+def _render_trade_gif(left_name, right_name, a_card, a_art, b_card, b_art) -> bytes:
+    """Left player's card (a) and right player's card (b) swap places under their names."""
+    import math, unicodedata as _ud
+    from PIL import ImageFilter
+    W, H = 560, 380
+    cw, ch = 150, 214
+    xl, xr, cy, amp = W * 0.27, W * 0.73, H * 0.585, 34
+    bg = _trade_bg(W, H)
+    d = ImageDraw.Draw(bg)
+    for name, cx in ((left_name, xl), (right_name, xr)):
+        txt = "#" + _ud.normalize("NFKC", name)
+        f, t = _fit_font(d, txt, 25, 250)
+        d.text((cx, 40), t, font=f, fill=(255, 255, 255), anchor="mm")
+    spa, spb = _trade_sprite(a_card, a_art, cw, ch), _trade_sprite(b_card, b_art, cw, ch)
+    shadow = Image.new("RGBA", (cw + 40, ch + 40), (0, 0, 0, 0))
+    ImageDraw.Draw(shadow).rounded_rectangle((20, 26, cw + 20, ch + 26), radius=16, fill=(0, 0, 0, 130))
+    shadow = shadow.filter(ImageFilter.GaussianBlur(9))
+
+    def put(frame, sp, cx, cy, sc):
+        w2, h2 = int(cw * sc), int(ch * sc)
+        sh = shadow.resize((int(shadow.width * sc), int(shadow.height * sc)), Image.BILINEAR)
+        frame.alpha_composite(sh, (int(cx - sh.width / 2), int(cy - sh.height / 2)))
+        s2 = sp.resize((w2, h2), Image.LANCZOS)
+        frame.alpha_composite(s2, (int(cx - w2 / 2), int(cy - h2 / 2)))
+
+    steps = 22
+    frames, durs = [], []
+    for i in range(steps + 1):
+        t = i / steps
+        e = t * t * (3 - 2 * t)
+        k = math.sin(math.pi * e)
+        fr = bg.copy()
+        put(fr, spb, xr + (xl - xr) * e, cy + amp * k, 1 - 0.10 * k)   # right card slides under
+        put(fr, spa, xl + (xr - xl) * e, cy - amp * k, 1 + 0.10 * k)   # left card arcs over the top
+        frames.append(fr.convert("RGB"))
+        durs.append(700 if i == 0 else (4000 if i == steps else 45))
+    # one shared palette keeps the gradient background from flickering between frames
+    sample = Image.new("RGB", (W, H * 3))
+    for j, idx in enumerate((0, steps // 2, steps)):
+        sample.paste(frames[idx], (0, H * j))
+    pal = sample.quantize(colors=200, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+    qf = [f.quantize(palette=pal, dither=Image.Dither.NONE) for f in frames]
+    out = io.BytesIO()
+    qf[0].save(out, format="GIF", save_all=True, append_images=qf[1:], duration=durs, loop=0, disposal=1)
+    return out.getvalue()
+
+async def _trade_gif_file(left_name, left_cid, right_name, right_cid):
+    """discord.File with the swap animation, or None if anything goes wrong."""
+    import asyncio
+    try:
+        a, b = CARDS[left_cid], CARDS[right_cid]
+        art_a, art_b = await asyncio.gather(_fetch_image(a.get("image", "")), _fetch_image(b.get("image", "")))
+        loop = asyncio.get_running_loop()
+        gif = await loop.run_in_executor(None, _render_trade_gif, left_name, right_name, a, art_a, b, art_b)
+        return discord.File(io.BytesIO(gif), filename="trade.gif")
+    except Exception as e:
+        print(f"[trade] gif failed: {type(e).__name__}: {e}")
+        return None
+
+# ─── /trade ───────────────────────────────────────────────────────────────────
+@tree.command(name="trade", description="Send a trade offer — expires in 5 minutes")
+@app_commands.describe(
+    opponent="Player to trade with",
+    your_card="Your card to offer — Collection ID (or a Catalog ID)",
+    their_card="Their card you want — Collection ID (or a Catalog ID)"
+)
+async def slash_trade(interaction: discord.Interaction, opponent: MemberOrUser, your_card: str, their_card: str):
+    if opponent == interaction.user:
+        await interaction.response.send_message("❌ Can't trade with yourself!", ephemeral=True)
+        return
+    if opponent.bot:
+        await interaction.response.send_message("❌ Can't trade with a bot!", ephemeral=True)
+        return
+
+    s_uid = str(interaction.user.id)
+    r_uid = str(opponent.id)
+    sender,   _ = get_player_copies(s_uid)
+    receiver, _ = get_player_copies(r_uid)
+
+    mine  = _resolve_copy(sender,   your_card)
+    theirs = _resolve_copy(receiver, their_card)
+    if not mine:
+        await interaction.response.send_message(f"❌ You don't own `{your_card}`! Check `/cards` for your Collection IDs.", ephemeral=True)
+        return
+    if not theirs:
+        await interaction.response.send_message(f"❌ {opponent.display_name} doesn't own `{their_card}`!", ephemeral=True)
+        return
+    your_sid,  your_card_id  = mine
+    their_sid, their_card_id = theirs
+
+    give_card = CARDS[your_card_id]
+    want_card = CARDS[their_card_id]
+    tax = int(card_value(give_card) * TRADE_TAX_PCT)
+
+    if sender["coins"] < tax:
+        await interaction.response.send_message(
+            f"❌ Need **{tax}{COIN}** for the trade tax but you only have **{sender['coins']}{COIN}**!",
+            ephemeral=True
+        )
+        return
+
+    offer_id   = str(uuid.uuid4())[:8].upper()
+    expires_at = _time.time() + TRADE_EXPIRY
+
+    # Store offer in receiver's data
+    offer = {
+        "from_uid":   s_uid,
+        "from_name":  interaction.user.display_name,
+        "your_card":  your_card_id,
+        "their_card": their_card_id,
+        "your_serial":  your_sid,
+        "their_serial": their_sid,
+        "tax":        tax,
+        "offer_id":   offer_id,
+        "expires_at": expires_at,
+    }
+    if "trade_offers" not in receiver:
+        receiver["trade_offers"] = {}
+    receiver["trade_offers"][offer_id] = offer
+    save_player(r_uid, receiver)
+
+    embed = _trade_confirmation_embed(
+        interaction.user.display_name,
+        opponent.display_name,
+        give_card, your_card_id,
+        want_card, their_card_id,
+        tax, offer_id, expires_at,
+        your_sid, their_sid
+    )
+
+    await interaction.response.defer()
+    gif = await _trade_gif_file(interaction.user.display_name, your_card_id,
+                                opponent.display_name, their_card_id)
+    kw = {}
+    if gif is not None:
+        embed.set_image(url="attachment://trade.gif")
+        embed.set_thumbnail(url=None)
+        kw["file"] = gif
+    await interaction.followup.send(
+        content=f"{opponent.mention} — you have a trade offer! Use `/accepttrade {offer_id}` to accept.",
+        embed=embed, **kw
+    )
+
+    # Auto-expire after 5 minutes
+    await asyncio.sleep(TRADE_EXPIRY)
+
+    # Check if offer still exists (wasn't accepted/cancelled)
+    fresh_receiver = get_player(r_uid)
+    if offer_id in fresh_receiver.get("trade_offers", {}):
+        del fresh_receiver["trade_offers"][offer_id]
+        save_player(r_uid, fresh_receiver)
+
+        expired_embed = discord.Embed(
+            title="Session Expired ⌛",
+            description=(
+                f"This trade session has expired.\n"
+                f"Please run the command again to continue.\n\n"
+                f"**Expired due to inactivity.**"
+            ),
+            color=C_RED
+        )
+        expired_embed.set_footer(text=f"Trade ID: {offer_id}  ·  Blue Lock Card Game")
+        try:
+            await interaction.followup.send(embed=expired_embed)
+        except Exception:
+            pass
+
+# ─── /mytrades ────────────────────────────────────────────────────────────────
+@tree.command(name="mytrades", description="View your incoming trade offers")
+async def slash_mytrades(interaction: discord.Interaction):
+    uid = str(interaction.user.id)
+    p   = get_player(uid)
+
+    # Purge expired offers first
+    now    = _time.time()
+    offers = p.get("trade_offers", {})
+    active = {oid: o for oid, o in offers.items() if now < o.get("expires_at", now + 1)}
+    if len(active) != len(offers):
+        p["trade_offers"] = active
+        save_player(uid, p)
+        offers = active
+
+    if not offers:
+        await interaction.response.send_message("📭 No active trade offers.", ephemeral=True)
+        return
+
+    embed = discord.Embed(
+        title="📬  Incoming Trade Offers",
+        description=f"{len(offers)} active offer(s)",
+        color=C_BLUE
+    )
+    for oid, offer in offers.items():
+        gc = CARDS.get(offer["your_card"],  {})
+        wc = CARDS.get(offer["their_card"], {})
+        secs_left = max(0, int(offer.get("expires_at", now) - now))
+        mins = secs_left // 60
+        secs = secs_left % 60
+        embed.add_field(
+            name=f"🔖 `{oid}` from **{offer['from_name']}**",
+            value=(
+                f"They give: {('`' + offer['your_serial'] + '` ') if offer.get('your_serial') else ''}**{gc.get('name','?')}** OVR {gc.get('ovr','?')}\n"
+                f"You give:  {('`' + offer['their_serial'] + '` ') if offer.get('their_serial') else ''}**{wc.get('name','?')}** OVR {wc.get('ovr','?')}\n"
+                f"Tax: **{offer['tax']}{COIN}** on them  ·  ⏰ {mins}m {secs:02}s left\n"
+                f"→ `/accepttrade {oid}`"
+            ),
+            inline=False
+        )
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+# ─── /accepttrade ─────────────────────────────────────────────────────────────
+@tree.command(name="accepttrade", description="Accept an incoming trade offer")
+@app_commands.describe(offer_id="Trade ID from /mytrades or the trade message")
+async def slash_accepttrade(interaction: discord.Interaction, offer_id: str):
+    offer_id  = offer_id.upper().strip()
+    r_uid     = str(interaction.user.id)
+    receiver  = get_player(r_uid)
+    offers    = receiver.get("trade_offers", {})
+
+    if offer_id not in offers:
+        await interaction.response.send_message(f"❌ Trade `{offer_id}` not found!", ephemeral=True)
+        return
+
+    offer = offers[offer_id]
+
+    # Check expiry
+    if _time.time() > offer.get("expires_at", 0):
+        del receiver["trade_offers"][offer_id]
+        save_player(r_uid, receiver)
+        expired_embed = discord.Embed(
+            title="Session Expired ⌛",
+            description="This session has expired. Please run the command again to continue.\n\n**Expired due to inactivity.**",
+            color=C_RED
+        )
+        await interaction.response.send_message(embed=expired_embed)
+        return
+
+    s_uid    = offer["from_uid"]
+    sender   = get_player(s_uid)
+    give_cid = offer["your_card"]
+    want_cid = offer["their_card"]
+    tax      = offer["tax"]
+    give_sid = offer.get("your_serial")
+    want_sid = offer.get("their_serial")
+    _sync_copies(sender); _sync_copies(receiver)
+    if give_sid and sender["copies"].get(give_sid) != give_cid:
+        del receiver["trade_offers"][offer_id]
+        save_player(r_uid, receiver)
+        await interaction.response.send_message(f"❌ The sender no longer owns `{give_sid}`. Trade cancelled.", ephemeral=True)
+        return
+    if want_sid and receiver["copies"].get(want_sid) != want_cid:
+        del receiver["trade_offers"][offer_id]
+        save_player(r_uid, receiver)
+        await interaction.response.send_message(f"❌ You no longer own `{want_sid}`. Trade cancelled.", ephemeral=True)
+        return
+
+    # Validate ownership
+    if give_cid not in sender["cards"]:
+        del receiver["trade_offers"][offer_id]
+        save_player(r_uid, receiver)
+        await interaction.response.send_message("❌ The sender no longer owns that card. Trade cancelled.", ephemeral=True)
+        return
+    if want_cid not in receiver["cards"]:
+        del receiver["trade_offers"][offer_id]
+        save_player(r_uid, receiver)
+        await interaction.response.send_message("❌ You no longer own that card. Trade cancelled.", ephemeral=True)
+        return
+    if sender["coins"] < tax:
+        del receiver["trade_offers"][offer_id]
+        save_player(r_uid, receiver)
+        await interaction.response.send_message(f"❌ Sender can't afford the {tax}{COIN} tax. Trade cancelled.", ephemeral=True)
+        return
+
+    await interaction.response.defer()
+
+    # Execute trade
+    sender["cards"].remove(give_cid)
+    sender["cards"].append(want_cid)
+    sender["coins"] -= tax
+
+    receiver["cards"].remove(want_cid)
+    receiver["cards"].append(give_cid)
+    del receiver["trade_offers"][offer_id]
+    if give_sid and want_sid:                      # the exact copies (and their serials) change hands
+        sender["copies"].pop(give_sid, None);   receiver["copies"][give_sid] = give_cid
+        receiver["copies"].pop(want_sid, None); sender["copies"][want_sid]   = want_cid
+        _lg = (sender.get("copy_levels") or {}).pop(give_sid, None)
+        _lw = (receiver.get("copy_levels") or {}).pop(want_sid, None)
+        if _lg: receiver.setdefault("copy_levels", {})[give_sid] = _lg
+        if _lw: sender.setdefault("copy_levels", {})[want_sid] = _lw
+
+    save_player(s_uid, sender)
+    save_player(r_uid, receiver)
+
+    gc = CARDS[give_cid]
+    wc = CARDS[want_cid]
+
+    embed = discord.Embed(
+        title="✅  TRADE COMPLETE",
+        description=f"Trade `{offer_id}` executed successfully!",
+        color=C_GREEN
+    )
+    gc_url = gc.get("image", "")
+    wc_url = wc.get("image", "")
+    if gc_url and gc_url.startswith("http"):
+        embed.set_image(url=gc_url)
+    if wc_url and wc_url.startswith("http"):
+        embed.set_thumbnail(url=wc_url)
+
+    embed.add_field(
+        name=f"📦 {offer['from_name']} received",
+        value=f"{('`' + want_sid + '` ') if want_sid else ''}**{wc['name']}**  `{wc['position']}`  OVR **{wc['ovr']}**",
+        inline=True
+    )
+    embed.add_field(
+        name=f"📦 {interaction.user.display_name} received",
+        value=f"{('`' + give_sid + '` ') if give_sid else ''}**{gc['name']}**  `{gc['position']}`  OVR **{gc['ovr']}**",
+        inline=True
+    )
+    embed.add_field(name="🏦 Tax Paid", value=f"**{tax:,}{COIN}** by {offer['from_name']}", inline=False)
+    embed.set_footer(text="Blue Lock Card Game  ·  Trade complete!")
+    gif = await _trade_gif_file(offer["from_name"], give_cid, interaction.user.display_name, want_cid)
+    kw = {}
+    if gif is not None:
+        embed.set_image(url="attachment://trade.gif")
+        embed.set_thumbnail(url=None)
+        kw["file"] = gif
+    await interaction.followup.send(
+        content=f"<@{s_uid}> — your trade was accepted!",
+        embed=embed, **kw
+    )
+
+# ─── /canceltrade ─────────────────────────────────────────────────────────────
+@tree.command(name="canceltrade", description="Cancel a trade offer you sent")
+@app_commands.describe(offer_id="Trade ID to cancel")
+async def slash_canceltrade(interaction: discord.Interaction, offer_id: str):
+    offer_id = offer_id.upper().strip()
+    s_uid    = str(interaction.user.id)
+    data     = load_data()
+
+    for uid, pdata in data.items():
+        offers = pdata.get("trade_offers", {})
+        if offer_id in offers and offers[offer_id]["from_uid"] == s_uid:
+            del data[uid]["trade_offers"][offer_id]
+            save_data(data)
+            embed = discord.Embed(
+                title="🗑️  TRADE CANCELLED",
+                description=f"Trade `{offer_id}` has been cancelled.",
+                color=C_RED
+            )
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            return
+
+    await interaction.response.send_message(f"❌ Trade `{offer_id}` not found or you didn't create it.", ephemeral=True)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# REDEEM CODE SYSTEM
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _parse_duration(text: str):
+    """'30m' / '2h' / '1d' (or plain minutes like '45') -> seconds, or None if invalid."""
+    import re
+    m = re.fullmatch(r"\s*(\d+)\s*([mhd]?)\s*", (text or "").lower())
+    if not m:
+        return None
+    n, unit = int(m.group(1)), (m.group(2) or "m")
+    return n * {"m": 60, "h": 3600, "d": 86400}[unit]
+
+# ─── /createcode (Owner only) ─────────────────────────────────────────────────
+@tree.command(name="createcode", description="[Owner only] Create a redeem code every player can use once")
+@app_commands.describe(
+    code="The code word (e.g. BLUELOCK2024)",
+    coins="Coins to give (0 for none)",
+    pack="Pack to give: novice, intermediate, advance, expert, master, legend, egoist (blank = none)",
+    duration="Optional time limit, e.g. 30m, 2h, 1d (leave blank for no expiry)",
+)
+async def slash_createcode(
+    interaction: discord.Interaction,
+    code: str,
+    coins: int = 0,
+    pack: str = "",
+    duration: str = "",
+):
+    if interaction.user.id not in OWNER_IDS:
+        await interaction.response.send_message("❌ Only the bot owner can create codes!", ephemeral=True)
+        return
+
+    # Validate at least one reward
+    pack = pack.lower().strip()
+    if coins <= 0 and pack == "":
+        await interaction.response.send_message(
+            "❌ A code needs at least one reward — set coins > 0 and/or a pack (novice … egoist).",
+            ephemeral=True
+        )
+        return
+
+    if pack and pack not in PACKS:
+        await interaction.response.send_message(
+            "❌ Invalid pack `" + pack + "`. Choose from: " + ", ".join(f"`{k}`" for k in PACKS) + ".",
+            ephemeral=True
+        )
+        return
+
+    import time as _time
+    expires_at = None
+    if duration.strip():
+        secs = _parse_duration(duration)
+        if not secs:
+            await interaction.response.send_message(
+                "❌ Invalid duration. Use e.g. `30m`, `2h` or `1d` (or leave it blank for no expiry).",
+                ephemeral=True)
+            return
+        expires_at = int(_time.time()) + secs
+
+    code = code.upper().strip()
+    codes = load_codes()
+
+    if code in codes:
+        await interaction.response.send_message(
+            f"❌ Code `{code}` already exists! Delete it first with `/deletecode`.", ephemeral=True
+        )
+        return
+
+    codes[code] = {
+        "coins":      max(0, coins),
+        "pack":       pack,          # "" means no pack reward
+        "used":       False,
+        "used_by":    [],            # list of user ids who already redeemed it
+        "global":     True,          # every player can redeem it once
+        "expires_at": expires_at,    # unix time, None = never expires
+        "created_by": str(interaction.user.id),
+    }
+    save_codes(codes)
+
+    # Build reward summary
+    rewards = []
+    if coins > 0:  rewards.append(f"**{coins:,}{COIN}**")
+    if pack:       rewards.append(f"**{PACKS[pack]['emoji']} {PACKS[pack]['name']}**")
+    reward_str = "  +  ".join(rewards)
+
+    embed = discord.Embed(
+        title="✅  CODE CREATED",
+        description="",
+        color=C_GREEN
+    )
+    embed.add_field(name="🔑 Code",     value=f"`{code}`",    inline=True)
+    embed.add_field(name="🎁 Reward",   value=reward_str,     inline=True)
+    embed.add_field(name="🔁 Uses",     value="Once per player", inline=True)
+    embed.add_field(name="⏳ Expires",  value=(f"<t:{expires_at}:R>" if expires_at else "Never"), inline=True)
+    embed.set_footer(text="Share this with your players!")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+# ─── /deletecode (Owner only) ─────────────────────────────────────────────────
+@tree.command(name="deletecode", description="[Owner only] Delete an existing redeem code")
+@app_commands.describe(code="The code to delete")
+async def slash_deletecode(interaction: discord.Interaction, code: str):
+    if interaction.user.id not in OWNER_IDS:
+        await interaction.response.send_message("❌ Only the bot owner can delete codes!", ephemeral=True)
+        return
+
+    code = code.upper().strip()
+    codes = load_codes()
+
+    if code not in codes:
+        await interaction.response.send_message(f"❌ Code `{code}` doesn't exist!", ephemeral=True)
+        return
+
+    del codes[code]
+    save_codes(codes)
+    await interaction.response.send_message(f"🗑️ Code `{code}` deleted.", ephemeral=True)
+
+# ─── /listcodes (Owner only) ──────────────────────────────────────────────────
+@tree.command(name="listcodes", description="[Owner only] View all redeem codes")
+async def slash_listcodes(interaction: discord.Interaction):
+    if interaction.user.id not in OWNER_IDS:
+        await interaction.response.send_message("❌ Only the bot owner can view codes!", ephemeral=True)
+        return
+
+    codes = load_codes()
+
+    if not codes:
+        await interaction.response.send_message("📭 No active codes.", ephemeral=True)
+        return
+
+    embed = discord.Embed(
+        title="🔑  ALL REDEEM CODES",
+        description=f"{len(codes)} code(s) total",
+        color=C_GOLD
+    )
+    for code, data in codes.items():
+        if data.get("global"):
+            import time as _time
+            n = len(data.get("used_by") or [])
+            status = f"🌍 Redeemed by **{n}** player{'s' if n != 1 else ''}"
+            exp = data.get("expires_at")
+            if exp:
+                status += f"\n⌛ Expired" if exp <= _time.time() else f"\n⏳ Expires <t:{exp}:R>"
+        else:
+            status = f"✅ Used by <@{data['used_by']}>" if data["used"] else "🟢 Available"
+        rewards = []
+        if data.get("coins", 0) > 0:
+            rewards.append(f"{data['coins']:,}{COIN}")
+        if data.get("pack"):
+            pk = PACKS.get(data["pack"], {})
+            rewards.append(f"{pk.get('emoji','🎴')} {pk.get('name', data['pack'])}")
+        reward_str = "  +  ".join(rewards) if rewards else "None"
+        embed.add_field(
+            name=f"`{code}`",
+            value=f"🎁 {reward_str}\n{status}",
+            inline=False
+        )
+    embed.set_footer(text="Use /deletecode to remove a code")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+# ─── /redeem (Players) ────────────────────────────────────────────────────────
+@tree.command(name="redeem", description="Redeem a code for coins and/or a free pack")
+@app_commands.describe(code="The redeem code to use")
+async def slash_redeem(interaction: discord.Interaction, code: str):
+    uid = str(interaction.user.id)
+
+    if uid not in load_data():
+        await interaction.response.send_message("Use `/start` first!", ephemeral=True)
+        return
+
+    p   = get_player(uid)
+
+    code  = code.upper().strip()
+    codes = load_codes()
+
+    if code not in codes:
+        await interaction.response.send_message(
+            f"❌ Code `{code}` is invalid or doesn't exist!", ephemeral=True
+        )
+        return
+
+    entry = codes[code]
+    import time as _time
+    if entry.get("expires_at") and entry["expires_at"] <= _time.time():
+        await interaction.response.send_message(
+            f"⌛ Code `{code}` has expired!", ephemeral=True)
+        return
+    if entry.get("global"):
+        if uid in (entry.get("used_by") or []):
+            await interaction.response.send_message(
+                f"❌ You've already redeemed `{code}`!", ephemeral=True
+            )
+            return
+    elif entry["used"]:          # old single-use codes
+        await interaction.response.send_message(
+            f"❌ Code `{code}` has already been redeemed!", ephemeral=True
+        )
+        return
+
+    # ── Collect rewards ──────────────────────────────────────────────────────
+    coin_reward = codes[code].get("coins", 0)
+    pack_key    = codes[code].get("pack", "")
+    pack_key    = {"elite": "expert", "legendary": "legend", "event": "master"}.get(pack_key, pack_key)   # old saved codes
+    pack_pulled = []
+
+    # Record the redemption first
+    if entry.get("global"):
+        entry["used_by"] = (entry.get("used_by") or []) + [uid]
+    else:
+        entry["used"]    = True
+        entry["used_by"] = uid
+    save_codes(codes)
+
+    # Apply coin reward
+    if coin_reward > 0:
+        p["coins"] = p.get("coins", 0) + coin_reward
+
+    # Apply pack reward — open the pack silently and add cards
+    if pack_key and pack_key in PACKS:
+        pack_pulled = open_pack(pack_key)
+        p["cards"].extend(pack_pulled)
+
+    save_player(uid, p)
+
+    # ── Build embed ───────────────────────────────────────────────────────────
+    pack_data = PACKS.get(pack_key, {}) if pack_key else {}
+
+    embed = discord.Embed(
+        title="🎉 Code Redeemed Successfully!",
+        description="You have successfully redeemed the code!",
+        color=C_GREEN,
+        timestamp=discord.utils.utcnow(),
+    )
+    embed.add_field(name="🔑 Code", value=f"`{code}`", inline=False)
+
+    rewards = []
+    if coin_reward > 0:
+        rewards.append(f"{COIN} **{coin_reward:,}** Coins")
+    if pack_pulled:
+        rewards.append(f"{pack_data.get('emoji', '🎴')} **1** {pack_data.get('name', 'Pack')}")
+        pack_pulled.sort(key=lambda cid: -CARDS[cid]["ovr"])
+        for cid in pack_pulled:
+            c = CARDS[cid]
+            rewards.append(f"{CARDS_EMOJI} {c['name']} - {c['ovr']} OVR ({c['position']})")
+    embed.add_field(name="🎁 Rewards Received", value="\n".join(rewards)[:1024] or "—", inline=False)
+
+    balance = [f"{COIN} Coins: **{p['coins']:,}**"]
+    embed.add_field(name="📊 Your Current Balance", value="\n".join(balance), inline=False)
+
+    if pack_pulled:
+        best_url = next((CARDS[cid].get("image", "") for cid in pack_pulled if CARDS[cid].get("image", "")), "")
+        if best_url:
+            embed.set_image(url=best_url)
+
+    embed.set_footer(text="Use /collection to see your cards")
+    await interaction.response.send_message(embed=embed)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# CARD REWARD SYSTEM  —  daily / weekly / monthly
+# ══════════════════════════════════════════════════════════════════════════════
+
+# Freebie drop odds by OVR range (percent). Each table adds up to 100.
+FREEBIE_ODDS = {
+    "claim":  [((60, 65), 7.79), ((66, 70), 25.0), ((71, 75), 30.0), ((76, 80), 25.0), ((81, 84), 10.0),
+               ((85, 88), 1.60), ((89, 92), 0.50), ((93, 97), 0.10), ((98, 99), 0.01)],
+    "daily":  [((71, 75), 19.0), ((76, 80), 35.0), ((81, 84), 30.0), ((85, 88), 10.0), ((89, 92), 5.0),
+               ((93, 97), 0.95), ((98, 99), 0.05)],
+    "weekly": [((85, 88), 45.0), ((89, 92), 45.0), ((93, 97), 9.5), ((98, 99), 0.5)],
+    "monthly": MONTHLY_ODDS,
+}
+
+def pull_card_by_ovr(kind: str) -> int:
+    """Freebie drop (claim / daily / weekly) from FREEBIE_ODDS."""
+    return _pull_from_tiers(FREEBIE_ODDS[kind])
+
+def _pull_from_tiers(tiers: list) -> int:
+    """Roll an OVR range from [((lo, hi), percent), ...], then a random card in it.
+    If no card exists in that range, the card closest to the range is used."""
+    (lo, hi) = random.choices([t[0] for t in tiers], weights=[t[1] for t in tiers], k=1)[0]
+    pool = [cid for cid, c in CARDS.items() if lo <= c["ovr"] <= hi]
+    if not pool:
+        def dist(cid):
+            o = CARDS[cid]["ovr"]
+            return 0 if lo <= o <= hi else min(abs(o - lo), abs(o - hi))
+        best = min(dist(cid) for cid in CARDS)
+        pool = [cid for cid in CARDS if dist(cid) == best]
+    return random.choice(pool)
+
+def _freebie_period(kind: str, now: float):
+    """(start, end) of the current fixed reset window, in UTC: daily = midnight, weekly = Monday 00:00."""
+    import datetime
+    d    = datetime.datetime.fromtimestamp(now, datetime.timezone.utc)
+    day0 = d.replace(hour=0, minute=0, second=0, microsecond=0)
+    if kind == "weekly":
+        day0 -= datetime.timedelta(days=d.weekday())
+    start = day0.timestamp()
+    return start, start + (604800 if kind == "weekly" else 86400)
+
+def claim_card_embed(card, cid, title, coins_bonus=0, player_coins=0):
+    """Shared styled embed for all card reward claims."""
+    embed = card_embed(card, cid=cid, title_prefix=f"{title} — ")
+    if coins_bonus:
+        embed.add_field(
+            name=f"{COIN} Bonus Coins",
+            value=f"**+{coins_bonus:,}{COIN}**  ·  Balance: **{player_coins:,}{COIN}**",
+            inline=False
+        )
+    return embed
+
+# ── "New Player Recruited" claim card (used by /claim /dailycard /weeklyclaim /monthlyclaim) ──
+def _newest_copy_sid(p: dict, cid: int):
+    """Serial of the copy you just received (new serials are always the highest)."""
+    mine = [sid for sid, c in (p.get("copies") or {}).items() if c == cid]
+    return max(mine, key=_serial_num) if mine else None
+
+class ClaimCardView(discord.ui.LayoutView):
+    """Components-V2 reward card: header, quick-sell/buy values, card art, Sell + Promote buttons."""
+    def __init__(self, user, cid: int, sid, kind: str, footer: str = "",
+                 bonus_coins: int = 0, balance: int = 0):
+        super().__init__(timeout=300)
+        self.user, self.cid, self.sid = user, cid, sid
+        self.kind, self.footer = kind, footer
+        self.bonus_coins, self.balance = bonus_coins, balance
+        card = CARDS[cid]
+        self.value = card_value(card)
+        self.quick = int(market_price(card) * MULTISELL_RATE)
+        self.state = None          # None | "sold" | "promoted" | "expired"
+        self.note  = ""
+        self.message = None
+        self._build()
+
+    def _build(self):
+        self.clear_items()
+        card = CARDS[self.cid]
+        kids = [
+            discord.ui.TextDisplay(
+                f"## 🎊 New Player Recruited!\n"
+                f"{self.user.mention} claimed their **{self.kind}** and secured a new reinforcement!"),
+            discord.ui.Separator(),
+            discord.ui.TextDisplay(
+                f"### {card['name']} (OVR {card['ovr']})\n"
+                f"> Quick sell: {COIN} **{self.quick:,}**\n"
+                f"> Buy value: {COIN} **{self.value:,}**"),
+        ]
+        if self.bonus_coins:
+            kids.append(discord.ui.TextDisplay(
+                f"{COIN} Bonus coins: **+{self.bonus_coins:,}**  ·  Balance: **{self.balance:,}**"))
+        art_url, _ = card_art(card, self.cid)
+        if art_url:
+            try:
+                gallery = discord.ui.MediaGallery()
+                gallery.add_item(media=art_url)
+                kids.append(gallery)
+            except Exception:
+                pass
+
+        if self.state == "sold":
+            kids.append(discord.ui.TextDisplay(self.note))
+        elif self.state == "promoted":
+            kids.append(discord.ui.TextDisplay(self.note))
+        else:
+            kids.append(discord.ui.TextDisplay(
+                "Promote this card to your collection, or sell it for coins. See options below."))
+            if self.state is None:
+                b_sell = discord.ui.Button(label=f"Sell ({self.quick:,})", emoji=COIN,
+                                           style=discord.ButtonStyle.danger)
+                b_prom = discord.ui.Button(label="Promote", emoji="⏫",
+                                           style=discord.ButtonStyle.secondary)
+                b_sell.callback = self._sell
+                b_prom.callback = self._promote
+                kids.append(discord.ui.ActionRow(b_sell, b_prom))
+        if self.footer:
+            kids.append(discord.ui.TextDisplay(f"-# {self.footer}"))
+        self.add_item(discord.ui.Container(*kids, accent_colour=C_GREEN))
+
+    def files(self):
+        _, f = card_art(CARDS[self.cid], self.cid)
+        return [f] if f else []
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user.id:
+            await interaction.response.send_message("❌ This isn't your reward.", ephemeral=True)
+            return False
+        return True
+
+    async def on_timeout(self):
+        if self.state is not None or self.message is None:
+            return
+        self.state = "expired"
+        self._build()
+        try:
+            await self.message.edit(view=self)
+        except Exception:
+            pass
+
+    async def _sell(self, interaction: discord.Interaction):
+        uid = str(interaction.user.id)
+        p, _ = get_player_copies(uid)                      # fresh state, no awaits until saved
+        sid = self.sid
+        if self.state or sid is None or (p.get("copies") or {}).get(sid) != self.cid:
+            await interaction.response.send_message("❌ You no longer own this copy.", ephemeral=True)
+            return
+        if sid in _team_best_copies(p):
+            await interaction.response.send_message(
+                "❌ This copy is in one of your teams — remove it from the team first.", ephemeral=True)
+            return
+        if get_copy_level(p, sid) > 1:
+            await interaction.response.send_message("❌ This copy has stars — it can't be quick-sold.", ephemeral=True)
+            return
+        p["copies"].pop(sid, None)
+        (p.get("copy_levels") or {}).pop(sid, None)
+        if self.cid in p["cards"]:
+            p["cards"].remove(self.cid)
+        p["coins"] = p.get("coins", 0) + self.quick
+        save_player(uid, p)
+        self.state = "sold"
+        self.note = f"💸 Sold for {COIN} **{self.quick:,}**  ·  New balance: {COIN} **{p['coins']:,}**"
+        self.stop()
+        self._build()
+        await interaction.response.edit_message(view=self)
+
+    async def _promote(self, interaction: discord.Interaction):
+        uid = str(interaction.user.id)
+        p, _ = get_player_copies(uid)                      # fresh state, no awaits until saved
+        card = CARDS[self.cid]
+        if self.state:
+            await interaction.response.send_message("❌ Already used.", ephemeral=True)
+            return
+        if self.sid is None or (p.get("copies") or {}).get(self.sid) != self.cid:
+            await interaction.response.send_message("❌ This copy is no longer available.", ephemeral=True)
+            return
+        # The copy is already saved in your inventory (so nothing is lost if the bot restarts);
+        # Promote simply confirms it as part of your collection and closes the choice.
+        self.state = "promoted"
+        self.note = f"✅ **{card['name']}** was promoted to your collection. (Collection ID `{self.sid}`)"
+        self.stop()
+        self._build()
+        await interaction.response.edit_message(view=self)
+
+async def send_claim_card(interaction, view: "ClaimCardView"):
+    """Send the claim card for both slash commands and `b ...` prefix commands."""
+    no_ping = discord.AllowedMentions.none()
+    sent = await interaction.response.send_message(view=view, files=view.files(), allowed_mentions=no_ping)
+    if hasattr(interaction, "original_response"):         # real slash command
+        view.message = await interaction.original_response()
+    else:                                                  # prefix command returns the reply Message
+        view.message = sent
+
+# ─── /claim (every hour) ──────────────────────────────────────────────────────
+@tree.command(name="claim", description="Claim a free card every hour")
+async def slash_claim(interaction: discord.Interaction):
+    import time
+    uid = str(interaction.user.id)
+    if uid not in load_data():
+        await interaction.response.send_message("Use `/start` first!", ephemeral=True)
+        return
+    p   = get_player(uid)
+    now = time.time()
+    last, cooldown = p.get("last_claim", 0), 3600
+    if now - last < cooldown:
+        remaining = cooldown - (now - last)
+        await interaction.response.send_message(
+            f"⏰ **Claim not ready!** Come back in **{int(remaining // 60)}m {int(remaining % 60)}s**.",
+            ephemeral=True)
+        return
+    cid  = pull_card_by_ovr("claim")
+    card = CARDS[cid]
+    p["cards"].append(cid)
+    p["last_claim"] = now
+    save_player(uid, p)
+    view = ClaimCardView(interaction.user, cid, _newest_copy_sid(p, cid), "hourly claim",
+                         footer=f"Card ID: {cid}  ·  Claim again in 1 hour  ·  Blue Lock TCG")
+    await send_claim_card(interaction, view)
+
+# ─── /dailycard ───────────────────────────────────────────────────────────────
+@tree.command(name="dailycard", description="Claim a free card every day")
+async def slash_dailycard(interaction: discord.Interaction):
+    import time
+    uid = str(interaction.user.id)
+
+    if uid not in load_data():
+        await interaction.response.send_message("Use `/start` first!", ephemeral=True)
+        return
+
+    p   = get_player(uid)
+
+    now = time.time()
+    start, end = _freebie_period("daily", now)     # resets at 00:00 UTC for everyone
+
+    if p.get("last_dailycard", 0) >= start:
+        remaining = end - now
+        h, m = int(remaining // 3600), int((remaining % 3600) // 60)
+        await interaction.response.send_message(
+            f"⏰ **Daily card already claimed!** Come back in **{h}h {m}m**.",
+            ephemeral=True
+        )
+        return
+
+    cid  = pull_card_by_ovr("daily")
+    card = CARDS[cid]
+    p["cards"].append(cid)
+    p["last_dailycard"] = now
+    save_player(uid, p)
+
+    view = ClaimCardView(interaction.user, cid, _newest_copy_sid(p, cid), "daily card",
+                         footer=f"Card ID: {cid}  ·  Resets daily at 00:00 UTC  ·  Blue Lock TCG")
+    await send_claim_card(interaction, view)
+
+# ─── /weeklyclaim ─────────────────────────────────────────────────────────────
+@tree.command(name="weeklyclaim", description="Claim a free high-OVR card every week")
+async def slash_weeklyclaim(interaction: discord.Interaction):
+    import time
+    uid = str(interaction.user.id)
+
+    if uid not in load_data():
+        await interaction.response.send_message("Use `/start` first!", ephemeral=True)
+        return
+
+    p   = get_player(uid)
+
+    now = time.time()
+    start, end = _freebie_period("weekly", now)    # resets Monday 00:00 UTC for everyone
+
+    if p.get("last_weekly", 0) >= start:
+        remaining = end - now
+        days = int(remaining // 86400)
+        h    = int((remaining % 86400) // 3600)
+        m    = int((remaining % 3600) // 60)
+        await interaction.response.send_message(
+            f"⏰ **Weekly reward already claimed!** Come back in **{days}d {h}h {m}m**.",
+            ephemeral=True
+        )
+        return
+
+    # Weekly gives SR+ guaranteed + 300 bonus coins
+    BONUS_COINS = 300
+    cid  = pull_card_by_ovr("weekly")
+    card = CARDS[cid]
+    p["cards"].append(cid)
+    p["coins"]       = p.get("coins", 0) + BONUS_COINS
+    p["last_weekly"] = now
+    save_player(uid, p)
+
+    view = ClaimCardView(interaction.user, cid, _newest_copy_sid(p, cid), "weekly reward",
+                         footer=f"Card ID: {cid}  ·  Resets every Monday 00:00 UTC  ·  Blue Lock TCG",
+                         bonus_coins=BONUS_COINS, balance=p["coins"])
+    await send_claim_card(interaction, view)
+
+# ─── /monthlyclaim ────────────────────────────────────────────────────────────
+@tree.command(name="monthlyclaim", description="Claim a free boosted card every 30 days")
+async def slash_monthlyclaim(interaction: discord.Interaction):
+    import time
+    uid = str(interaction.user.id)
+
+    if uid not in load_data():
+        await interaction.response.send_message("Use `/start` first!", ephemeral=True)
+        return
+
+    p   = get_player(uid)
+
+    now      = time.time()
+    last     = p.get("last_monthly", 0)
+    cooldown = MONTHLY_RESET
+
+    if now - last < cooldown:
+        remaining = cooldown - (now - last)
+        days = int(remaining // 86400)
+        h    = int((remaining % 86400) // 3600)
+        await interaction.response.send_message(
+            f"⏰ **Monthly reward already claimed!** Come back in **{days}d {h}h**.",
+            ephemeral=True
+        )
+        return
+
+    # Monthly gives a high-OVR-boosted card + 1000 bonus coins
+    BONUS_COINS = 1000
+    cid  = _pull_from_tiers(MONTHLY_ODDS)
+    card = CARDS[cid]
+    p["cards"].append(cid)
+    p["coins"]        = p.get("coins", 0) + BONUS_COINS
+    p["last_monthly"] = now
+    save_player(uid, p)
+
+    view = ClaimCardView(interaction.user, cid, _newest_copy_sid(p, cid), "monthly reward",
+                         footer=f"Card ID: {cid}  ·  Resets every 30 days  ·  Blue Lock TCG",
+                         bonus_coins=BONUS_COINS, balance=p["coins"])
+    await send_claim_card(interaction, view)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# CARD LEVEL SYSTEM
+# ══════════════════════════════════════════════════════════════════════════════
+
+# ─── /rankup ──────────────────────────────────────────────────────────────────
+def _rankup_embed(card, card_id, old_stars, new_stars, spare_left, title):
+    old_ovr = card["ovr"] + old_stars * OVR_PER_LEVEL
+    new_ovr = card["ovr"] + new_stars * OVR_PER_LEVEL
+    gain    = new_stars - old_stars
+    embed = discord.Embed(
+        title=title,
+        description=f"**{card['name']}** grows stronger, Striker.",
+        color=C_BLUE)
+    set_card_image(embed, card)
+    embed.add_field(name="Stars",     value=f"{star_bar(old_stars)} → {star_bar(new_stars)}", inline=False)
+    embed.add_field(name="OVR Boost", value=f"`{old_ovr}` → `{new_ovr}`  (+{gain * OVR_PER_LEVEL})", inline=False)
+    embed.add_field(name="Duplicates Used", value=f"{gain} sacrificed", inline=False)
+    if new_stars < MAX_STARS:
+        embed.add_field(name="Next Rank",
+                        value=f"Costs **1** duplicate per star  ·  you have **{max(spare_left, 0)}** spare", inline=False)
+    else:
+        embed.add_field(name="🏅 MAX RANK", value=f"Fully ranked up at {star_bar(MAX_STARS)}", inline=False)
+    embed.set_footer(text=f"Card ID: {card_id}")
+    return embed
+
+def _apply_rankup(p, card_id, gain):
+    """Sacrifice `gain` duplicates and add `gain` stars. Returns (old_stars, new_stars)."""
+    _sync_copies(p)
+    copies = p["copies"]
+    mine = sorted((sid for sid, c in copies.items() if c == card_id),
+                  key=lambda s: (-get_copy_level(p, s), _serial_num(s)))
+    target = mine[0]                                   # your highest-star copy gets the new stars
+    old_stars = get_copy_level(p, target) - 1
+    # sacrifice the weakest duplicates first (lowest stars, newest first)
+    sac = sorted(mine[1:], key=lambda s: (get_copy_level(p, s), -_serial_num(s)))[:gain]
+    for sid in sac:
+        copies.pop(sid, None)
+        (p.get("copy_levels") or {}).pop(sid, None)
+        p["cards"].remove(card_id)
+    new_stars = old_stars + len(sac)
+    p.setdefault("copy_levels", {})[target] = new_stars + 1    # level = stars + 1
+    return old_stars, new_stars
+
+class RankUpAllView(discord.ui.View):
+    """Single button under a rank-up result: spend every spare duplicate on more stars."""
+    def __init__(self, user_id: int, card_id: int, possible: int):
+        super().__init__(timeout=120)
+        self.user_id, self.card_id = user_id, card_id
+        btn = discord.ui.Button(label=f"Rank up all (+{possible}★)", style=discord.ButtonStyle.primary)
+        btn.callback = self._rank_all
+        self.add_item(btn)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("Run `/rankup` on your own card.", ephemeral=True)
+            return False
+        return True
+
+    async def _rank_all(self, interaction: discord.Interaction):
+        uid  = str(interaction.user.id)
+        p    = get_player(uid)
+        card = CARDS[self.card_id]
+        room  = MAX_STARS - card_stars(p, self.card_id)
+        spare = p["cards"].count(self.card_id) - 1
+        gain  = min(room, spare)
+        if gain < 1:
+            await interaction.response.edit_message(view=None)
+            return
+        old_stars, new_stars = _apply_rankup(p, self.card_id, gain)
+        save_player(uid, p)
+        embed = _rankup_embed(card, self.card_id, old_stars, new_stars,
+                              p["cards"].count(self.card_id) - 1, f"⭐ Rank Up x{gain}!")
+        await interaction.response.edit_message(embed=embed, view=None)
+
+@tree.command(name="rankup", description="Rank a card up one star by sacrificing 1 duplicate (max 5 stars)")
+@app_commands.describe(card_id="Collection ID of the card to rank up (from /collection) — or its catalog ID")
+async def slash_rankup(interaction: discord.Interaction, card_id: int):
+    uid = str(interaction.user.id)
+    p, _ = get_player_copies(uid)
+    _hit = _resolve_copy(p, str(card_id))          # /collection shows Collection IDs, not catalog IDs
+    if _hit:
+        card_id = _hit[1]
+
+    if card_id not in CARDS:
+        await interaction.response.send_message(f"❌ Card ID `{card_id}` doesn't exist!", ephemeral=True)
+        return
+
+    card  = CARDS[card_id]
+    owned = p["cards"].count(card_id)
+    if owned == 0:
+        await interaction.response.send_message(f"❌ You don't own card ID `{card_id}`!", ephemeral=True)
+        return
+
+    stars = card_stars(p, card_id)
+    if stars >= MAX_STARS:
+        await interaction.response.send_message(
+            f"⛔ **{card['name']}** is already at max rank {star_bar(MAX_STARS)}!", ephemeral=True)
+        return
+    if owned < 2:
+        await interaction.response.send_message(
+            f"❌ You need **1 duplicate** of **{card['name']}** to rank it up "
+            f"({star_bar(stars)} → {star_bar(stars + 1)}). You only own **1** copy.", ephemeral=True)
+        return
+
+    old_stars, new_stars = _apply_rankup(p, card_id, 1)
+    save_player(uid, p)
+
+    spare    = p["cards"].count(card_id) - 1
+    possible = min(MAX_STARS - new_stars, spare)            # more stars the leftover duplicates could buy
+    embed = _rankup_embed(card, card_id, old_stars, new_stars, spare, "⭐ Rank Up!")
+    if possible >= 1:
+        await interaction.response.send_message(embed=embed, view=RankUpAllView(interaction.user.id, card_id, possible))
+    else:
+        await interaction.response.send_message(embed=embed)
+
+# ─── /cardrank ────────────────────────────────────────────────────────────────
+@tree.command(name="cardrank", description="Check the star rank and boosted OVR of one of your cards")
+@app_commands.describe(card_id="Collection ID of the card to inspect (from /collection) — or its catalog ID")
+async def slash_cardrank(interaction: discord.Interaction, card_id: int):
+    uid = str(interaction.user.id)
+    p, _ = get_player_copies(uid)
+    _hit = _resolve_copy(p, str(card_id))
+    if _hit:
+        card_id = _hit[1]
+
+    if card_id not in CARDS:
+        await interaction.response.send_message(f"❌ Card ID `{card_id}` doesn't exist!", ephemeral=True)
+        return
+    if card_id not in p["cards"]:
+        await interaction.response.send_message(f"❌ You don't own card ID `{card_id}`!", ephemeral=True)
+        return
+
+    card        = CARDS[card_id]
+    stars_now   = card_stars(p, card_id)
+    boosted_ovr = get_card_ovr(p, card_id)
+    owned       = p["cards"].count(card_id)
+
+    embed = discord.Embed(
+        title=f"📊  {card['name'].upper()} — CARD INFO",
+        description=(f"{STAR_MAP[card['stars']]}  ·  " if card.get("stars") else "") + f"Value {COIN} **{card_value(card):,}**",
+        color=C_BLUE)
+    set_card_image(embed, card)
+    embed.add_field(name="Star Rank", value=f"{star_bar(stars_now)}  **{stars_now}/{MAX_STARS}**", inline=False)
+    embed.add_field(name="Base OVR",    value=f"**{card['ovr']}**", inline=True)
+    embed.add_field(name="Boosted OVR", value=f"**{boosted_ovr}**  *(+{boosted_ovr - card['ovr']})*", inline=True)
+    embed.add_field(name="Copies Owned", value=f"**{owned}**", inline=True)
+
+    stats = _card_stats_text(card)
+    if stats:
+        embed.add_field(name="📊 Stats", value=stats, inline=False)
+
+    if stars_now < MAX_STARS:
+        can = "✅ Ready!" if owned >= 2 else "❌ Need 1 duplicate"
+        embed.add_field(name=f"Next Rank ({stars_now}★ → {stars_now + 1}★)",
+                        value=f"Costs **1** duplicate  ·  {can}", inline=False)
+    else:
+        embed.add_field(name="🏅 MAX RANK", value="This card is fully ranked up!", inline=False)
+
+    if (card.get("ability") or "").strip() and card["ability"].strip().lower() != "none":
+        embed.add_field(name="⚡ Ability", value=f"*{card['ability']}*", inline=False)
+    embed.set_footer(text=f"Card ID: {card_id}  ·  Use /rankup to star up!")
+    await interaction.response.send_message(embed=embed)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PACK SYSTEM
+# ══════════════════════════════════════════════════════════════════════════════
+
+# ── Buyable packs (shown in /buypack): name + emoji overrides, same odds/prices as before ──
+_PACK_EMOJI = {"novice": "<:041:1475767766954020977>", "advance": "<:040:1475767711710580909>",
+               "expert": "<:038:1475767633973608519>", "master": "<:042:1475767807299027046>",
+               "legend": "<:039:1475767676201865379>"}
+_PACK_NAME  = {"novice": "Beginner Pack", "advance": "Advanced Pack", "expert": "Expert Pack",
+               "master": "Master Pack", "legend": "Legend Pack"}
+BUY_PACK_KEYS = ["novice", "advance", "expert", "master", "legend"]
+for _k in BUY_PACK_KEYS:
+    PACKS[_k]["emoji"] = _PACK_EMOJI[_k]
+    PACKS[_k]["name"]  = _PACK_NAME[_k]
+    PACKS[_k]["cards"] = 1          # one card per pack
+
+def open_pack(pack_key: str) -> list:
+    """Pull PACK_CARDS cards, each rolled from the pack's OVR-range odds. Returns card IDs."""
+    pack = PACKS[pack_key]
+    pulled = [_pull_from_tiers(pack["odds"]) for _ in range(pack.get("cards", PACK_CARDS))]
+    random.shuffle(pulled)
+    return pulled
+
+def _pack_odds_lines(pack: dict) -> str:
+    return "\n".join(f"OVR {lo}–{hi}  ·  {pct:g}%" for (lo, hi), pct in pack["odds"])
+
+def pack_result_embed(pack_key: str, pulled: list, player: discord.Member, coins_left: int) -> discord.Embed:
+    """Build the full pack opening embed showing all 10 cards."""
+    pack  = PACKS[pack_key]
+    cards = [CARDS[cid] for cid in pulled]
+
+    # Summary: best pull + total value
+    best  = max(cards, key=lambda c: c["ovr"])
+    total = sum(card_value(c) for c in cards)
+    summary = f"Best pull: **{best['name']}** `OVR {best['ovr']}`  ·  Total value {COIN} **{total:,}**"
+
+    embed = discord.Embed(
+        title=f"{pack['emoji']}  {pack['name'].upper()} — OPENED!",
+        description=f"{player.mention} opened a **{pack['name']}**!\n{summary}",
+        color=pack["color"]
+    )
+
+    # Show the highest-OVR card's image
+    best_cid = None
+    for cid in sorted(pulled, key=lambda c: -CARDS[c]["ovr"]):
+        if CARDS[cid].get("image", ""):
+            best_cid = cid
+            break
+    if best_cid:
+        embed.set_image(url=CARDS[best_cid]["image"])
+
+    # List all 10 cards split into two columns of 5
+    col1, col2 = [], []
+    for i, (cid, card) in enumerate(zip(pulled, cards)):
+        line = f"{CARDS_EMOJI} **{card['name']}** `OVR {card['ovr']}`"
+        if i < 5:
+            col1.append(line)
+        else:
+            col2.append(line)
+
+    embed.add_field(name="Cards  (1–5)", value="\n".join(col1), inline=True)
+    embed.add_field(name="Cards  (6–10)", value="\n".join(col2), inline=True)
+    embed.add_field(name="\u200b", value="\u200b", inline=True)
+    embed.add_field(
+        name="💰 Balance After",
+        value=f"**{coins_left:,}{COIN}**",
+        inline=True
+    )
+    embed.add_field(
+        name="⭐ Best Pull",
+        value=(lambda b: f"**{b['name']}** — OVR **{b['ovr']}**")(max(cards, key=lambda c: c["ovr"])) if cards else "None",
+        inline=True
+    )
+    embed.set_footer(text=f"10 cards added to your collection  ·  Blue Lock Card Game")
+    return embed
+
+# ─── /packs ───────────────────────────────────────────────────────────────────
+@tree.command(name="packinfo", description="Browse the packs and their odds")
+async def slash_packinfo(interaction: discord.Interaction):
+    uid = str(interaction.user.id)
+    p   = get_player(uid)
+
+    embed = discord.Embed(
+        title="🎴  Card Packs",
+        description=f"*Each pack contains **1 card**. Odds are by OVR range.*\nBalance: **{p['coins']:,}** {COIN}",
+        color=C_BLUE
+    )
+    for key in BUY_PACK_KEYS:
+        pack = PACKS[key]
+        free = p.get("novice_packs", 0) if key == "novice" else 0
+        if free > 0:
+            price_label, ok = f"**{free}** free", "✅"
+        else:
+            price_label, ok = f"**{pack['price']:,}**{COIN}", ("✅" if p["coins"] >= pack["price"] else "❌")
+        embed.add_field(
+            name=f"{pack['emoji']} {pack['name']}  —  {price_label}  {ok}",
+            value=f"{_pack_odds_lines(pack)}",
+            inline=False
+        )
+    embed.set_footer(text="Use /buypack to buy packs!")
+    await interaction.response.send_message(embed=embed)
+
+
+# ─── Pack preview (Legend pack) ───────────────────────────────────────────────
+def pack_preview_embed(pack_key: str, p: dict) -> discord.Embed:
+    pack = PACKS[pack_key]
+    embed = discord.Embed(title=f"{pack['emoji']} {pack['name']}", color=pack.get("color", C_GOLD))
+    embed.add_field(
+        name="Pack Contents",
+        value=f"{CARDS_EMOJI} `{pack['cards']}` cards per pack",
+        inline=False)
+    embed.add_field(name="Odds",     value=_pack_odds_lines(pack), inline=False)
+    embed.add_field(name="Price",    value=f"{COIN} `{pack['price']:,}`", inline=False)
+    embed.add_field(name="You have", value=f"{COIN} `{p['coins']:,}`", inline=False)
+    if str(pack.get("thumbnail", "")).startswith("http"):
+        embed.set_thumbnail(url=pack["thumbnail"])
+    if str(pack.get("image", "")).startswith("http"):
+        embed.set_image(url=pack["image"])
+    return embed
+
+class PackPreviewView(discord.ui.View):
+    def __init__(self, owner_id: int, pack_key: str):
+        super().__init__(timeout=60)
+        self.owner_id = owner_id
+        self.pack_key = pack_key
+        self.message = None
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("❌ This isn't your pack menu!", ephemeral=True)
+            return False
+        return True
+
+    async def on_timeout(self):
+        if self.message:
+            try:
+                await self.message.edit(view=None)
+            except Exception:
+                pass
+
+    @discord.ui.button(label="Open Pack", style=discord.ButtonStyle.primary)
+    async def open_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        uid = str(interaction.user.id)
+        p = get_player(uid)
+        pack_data = PACKS[self.pack_key]
+        price = pack_data["price"]
+        if p["coins"] < price:
+            await interaction.response.send_message(
+                f"❌ Need **{price:,}{COIN}** for the **{pack_data['name']}** but you only have "
+                f"**{p['coins']:,}{COIN}**!\nYou need **{price - p['coins']:,}{COIN}** more.",
+                ephemeral=True)
+            return
+        await interaction.response.defer()
+        pulled = open_pack(self.pack_key)
+        p["coins"] -= price
+        p["cards"].extend(pulled)
+        save_player(uid, p)
+        pulled.sort(key=lambda cid: -CARDS[cid]["ovr"])
+        embed = pack_result_embed(self.pack_key, pulled, interaction.user, p["coins"])
+        self.stop()
+        await interaction.edit_original_response(embed=embed, view=None)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        await interaction.response.edit_message(content="Pack opening cancelled.", embed=None, view=None)
+
+# ─── /packs  (Open Your Packs: dropdown of the packs you own) ────────────────
+def _pack_counts(p: dict) -> dict:
+    """{pack key: how many you own}. Free starter packs count as Beginner packs."""
+    inv = p.get("pack_inv") or {}
+    out = {k: int(inv.get(k, 0)) for k in BUY_PACK_KEYS}
+    out["novice"] += int(p.get("novice_packs", 0))
+    return {k: n for k, n in out.items() if n > 0}
+
+def _take_pack(p: dict, key: str) -> bool:
+    inv = p.setdefault("pack_inv", {})
+    if inv.get(key, 0) > 0:
+        inv[key] -= 1
+        if inv[key] <= 0:
+            del inv[key]
+        return True
+    if key == "novice" and p.get("novice_packs", 0) > 0:
+        p["novice_packs"] -= 1
+        return True
+    return False
+
+def _open_menu_embed(user, p: dict) -> discord.Embed:
+    counts = _pack_counts(p)
+    e = discord.Embed(title="Open Your Packs", color=0x9B59B6, timestamp=discord.utils.utcnow())
+    if counts:
+        e.description = "Select a pack from the dropdown below to open a pack"
+        e.add_field(name="Your Available Packs",
+                    value="\n".join(f"{PACKS[k]['emoji']} **{PACKS[k]['name']}** x{n}" for k, n in counts.items()),
+                    inline=False)
+        e.set_footer(text="Once opened, a pack claim will be consumed.")
+    else:
+        e.description = "You have no packs to open. Buy some with `/buypack`!"
+    return _buy_author(e, user)
+
+def pack_opened_embed(pack_key: str, pulled: list, user) -> discord.Embed:
+    """'Pack Opened!' card: the pulled card's image, plus a Pack ID."""
+    pack = PACKS[pack_key]
+    cards = [CARDS[c] for c in pulled]
+    e = discord.Embed(title="Pack Opened!",
+                      description=f"You opened {pack['emoji']} **{pack['name']}** and received {len(cards)} card(s).",
+                      color=0x2ECC71)
+    img = next((c["image"] for c in cards if has_card_image(c)), None)
+    if img:
+        e.set_image(url=img)
+    else:
+        e.description += "\n\n" + "\n".join(f"{CARDS_EMOJI} **{c['name']}** `OVR {c['ovr']}`" for c in cards)
+    e.set_footer(text=f"Pack ID: {uuid.uuid4()}")
+    return _buy_author(e, user)
+
+def _open_pack_for(user, key: str):
+    """Use up one `key` pack and open it -> (embed, packs of that kind left) or None if you have none."""
+    uid = str(user.id)
+    p = get_player(uid)
+    if not _take_pack(p, key):
+        return None
+    pulled = open_pack(key)
+    p["cards"].extend(pulled)
+    save_player(uid, p)
+    return pack_opened_embed(key, pulled, user), _pack_counts(p).get(key, 0), p
+
+class _OpenAgainView(discord.ui.View):
+    def __init__(self, owner_id: int, key: str, left: int):
+        super().__init__(timeout=180)
+        self.owner_id, self.key = owner_id, key
+        btn = discord.ui.Button(label=f"Open Again ({left} left)", style=discord.ButtonStyle.primary,
+                                emoji=discord.PartialEmoji.from_str(PACKS[key]["emoji"]))
+        btn.callback = self._again
+        self.add_item(btn)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("❌ This isn't your pack!", ephemeral=True)
+            return False
+        return True
+
+    async def _again(self, interaction: discord.Interaction):
+        res = _open_pack_for(interaction.user, self.key)
+        if res is None:
+            await interaction.response.edit_message(view=None)
+            await interaction.followup.send("📭 You don't have any more of that pack.", ephemeral=True)
+            return
+        emb, left, _p = res
+        await interaction.response.edit_message(embed=emb, view=_OpenAgainView(self.owner_id, self.key, left) if left else None)
+
+class _OpenPackSelect(discord.ui.Select):
+    def __init__(self, counts: dict):
+        super().__init__(placeholder="Select a pack to open", min_values=1, max_values=1, options=[
+            discord.SelectOption(label=f"{PACKS[k]['name']} x{n}", value=k,
+                                 emoji=discord.PartialEmoji.from_str(PACKS[k]["emoji"]))
+            for k, n in counts.items()])
+
+    async def callback(self, interaction: discord.Interaction):
+        key = self.values[0]
+        res = _open_pack_for(interaction.user, key)
+        if res is None:
+            await interaction.response.send_message("❌ You don't have that pack anymore.", ephemeral=True)
+            return
+        emb, left, p = res
+        counts = _pack_counts(p)
+        await interaction.response.edit_message(embed=_open_menu_embed(interaction.user, p),
+                                                view=_OpenPackView(interaction.user.id, counts) if counts else None)
+        await interaction.followup.send(embed=emb, view=_OpenAgainView(interaction.user.id, key, left) if left else discord.utils.MISSING)
+
+class _OpenPackView(discord.ui.View):
+    def __init__(self, owner_id: int, counts: dict):
+        super().__init__(timeout=180)
+        self.owner_id = owner_id
+        self.add_item(_OpenPackSelect(counts))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("❌ This isn't your pack menu!", ephemeral=True)
+            return False
+        return True
+
+@tree.command(name="packs", description="Open the packs you own")
+async def slash_packs(interaction: discord.Interaction):
+    uid = str(interaction.user.id)
+    if uid not in load_data():
+        await interaction.response.send_message("Use `/start` first!", ephemeral=True)
+        return
+    p = get_player(uid)
+    counts = _pack_counts(p)
+    if not counts:
+        await interaction.response.send_message(
+            "📭 You don't own any packs. Buy some with `/buypack`!", ephemeral=True)
+        return
+    await interaction.response.send_message(embed=_open_menu_embed(interaction.user, p),
+                                            view=_OpenPackView(interaction.user.id, counts))
+
+# ─── /buypack  (dropdown → quantity form → purchase) ─────────────────────────
+MAX_PACKS_PER_BUY = 10          # one result embed per pack, Discord allows 10 embeds per message
+
+def _buy_author(embed: discord.Embed, user) -> discord.Embed:
+    try:
+        embed.set_author(name=user.name, icon_url=user.display_avatar.url)
+    except Exception:
+        embed.set_author(name=user.name)
+    return embed
+
+def _buy_menu_embed(user, p: dict) -> discord.Embed:
+    lines = []
+    for k in BUY_PACK_KEYS:
+        pk = PACKS[k]
+        lines.append(f"{pk['emoji']} **{pk['name']}** - Price: {pk['price']:,} {COIN}")
+    e = discord.Embed(title="Buy a Pack",
+                      description="Select a pack from the dropdown below to purchase. Then, specify the quantity.",
+                      color=C_BLUE, timestamp=discord.utils.utcnow())
+    e.add_field(name="Available Packs", value="\n".join(lines), inline=False)
+    e.set_footer(text="Make sure you have enough coins for your purchase!")
+    return _buy_author(e, user)
+
+async def _buy_packs(interaction, user, pack_key: str, qty: int, ephemeral: bool):
+    """Buy `qty` packs into the player's pack inventory (opened later with /packs). Must already be deferred."""
+    uid = str(user.id)
+    p = get_player(uid)
+    pack = PACKS[pack_key]
+    cost = qty * pack["price"]
+    if p["coins"] < cost:
+        await interaction.followup.send(
+            f"❌ You need **{cost:,}{COIN}** for **{qty} x {pack['name']}** but you only have **{p['coins']:,}{COIN}**.\n"
+            f"You need **{cost - p['coins']:,}{COIN}** more.", ephemeral=True)
+        return
+    p["coins"] -= cost
+    inv = p.setdefault("pack_inv", {})
+    inv[pack_key] = inv.get(pack_key, 0) + qty
+    save_player(uid, p)
+
+    e = discord.Embed(title="Pack Purchase Successful!",
+                      description=f"You purchased **{qty} x** {pack['emoji']} **{pack['name']}** pack(s) for a total of {cost:,} {COIN}.",
+                      color=0xF1C40F, timestamp=discord.utils.utcnow())
+    e.add_field(name="Total Cost", value=f"{cost:,} coins", inline=False)
+    e.add_field(name="Your Packs", value=f"{pack['emoji']} **{pack['name']}** x{inv[pack_key]}", inline=False)
+    e.set_footer(text="Good luck collecting your cards! Open them with /packs")
+    await interaction.followup.send(embed=_buy_author(e, user), ephemeral=ephemeral)
+
+class _BuyQtyModal(discord.ui.Modal, title="Enter Pack Quantity"):
+    quantity = discord.ui.TextInput(label="Quantity", placeholder="Enter how many packs you want to buy",
+                                    required=True, max_length=3)
+
+    def __init__(self, pack_key: str):
+        super().__init__()
+        self.pack_key = pack_key
+
+    async def on_submit(self, interaction: discord.Interaction):
+        raw = str(self.quantity.value).strip()
+        if not raw.isdigit() or not (1 <= int(raw) <= MAX_PACKS_PER_BUY):
+            await interaction.response.send_message(
+                f"❌ Enter a whole number from 1 to {MAX_PACKS_PER_BUY}.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        await _buy_packs(interaction, interaction.user, self.pack_key, int(raw), True)
+
+class _BuyPackSelect(discord.ui.Select):
+    def __init__(self):
+        super().__init__(placeholder="Choose a pack to buy", min_values=1, max_values=1, options=[
+            discord.SelectOption(label=PACKS[k]["name"], value=k, description=f"{PACKS[k]['price']:,} coins",
+                                 emoji=discord.PartialEmoji.from_str(PACKS[k]["emoji"]))
+            for k in BUY_PACK_KEYS])
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(_BuyQtyModal(self.values[0]))
+
+class _BuyPackView(discord.ui.View):
+    def __init__(self, owner_id: int):
+        super().__init__(timeout=180)
+        self.owner_id = owner_id
+        self.add_item(_BuyPackSelect())
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("❌ This isn't your pack menu!", ephemeral=True)
+            return False
+        return True
+
+@tree.command(name="buypack", description="Buy card packs")
+@app_commands.describe(pack="Skip the menu: pack to buy", quantity="Skip the menu: how many (1-10)")
+@app_commands.choices(pack=[app_commands.Choice(name=f"{PACKS[k]['name']}  ({PACKS[k]['price']:,} coins)", value=k)
+                            for k in BUY_PACK_KEYS])
+async def slash_buypack(interaction: discord.Interaction, pack: str = "", quantity: int = 1):
+    uid = str(interaction.user.id)
+    if uid not in load_data():
+        await interaction.response.send_message("Use `/start` first!", ephemeral=True)
+        return
+    real = hasattr(interaction, "original_response")       # real slash command (the `b buypack` prefix shim is not)
+    pack = (pack or "").lower().strip()
+    if not pack:                                            # the menu
+        await interaction.response.send_message(embed=_buy_menu_embed(interaction.user, get_player(uid)),
+                                                view=_BuyPackView(interaction.user.id), ephemeral=True)
+        return
+    if pack not in BUY_PACK_KEYS:
+        await interaction.response.send_message(
+            "❌ Invalid pack! Choose: " + ", ".join(f"`{k}`" for k in BUY_PACK_KEYS), ephemeral=True)
+        return
+    if not (1 <= quantity <= MAX_PACKS_PER_BUY):
+        await interaction.response.send_message(f"❌ Quantity must be 1 to {MAX_PACKS_PER_BUY}.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=real)
+    await _buy_packs(interaction, interaction.user, pack, quantity, real)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# OWNER CARD EDITOR  —  /editcard
+# ══════════════════════════════════════════════════════════════════════════════
+
+@tree.command(name="editcard", description="[Owner only] Edit a card's image, OVR or stats")
+@app_commands.describe(
+    card_id  = "Card ID to edit",
+    image    = "New image URL (leave blank to keep current)",
+    ovr      = "New OVR value (leave blank to keep current)",
+    pac      = "New PAC stat (leave blank to keep)",
+    sho      = "New SHO stat (leave blank to keep)",
+    pas      = "New PAS stat (leave blank to keep)",
+    dri      = "New DRI stat (leave blank to keep)",
+    defense  = "New DEF stat (leave blank to keep)",
+    phy      = "New PHY stat (leave blank to keep)",
+    positions = "All positions it can play, main first, e.g. ST,LW (replaces the old ones)",
+)
+async def slash_editcard(
+    interaction: discord.Interaction,
+    card_id : int,
+    image   : str = "",
+    ovr     : int = -1,
+    pac     : int = -1,
+    sho     : int = -1,
+    pas     : int = -1,
+    dri     : int = -1,
+    defense : int = -1,
+    phy     : int = -1,
+    positions: str = "",
+):
+    if interaction.user.id not in OWNER_IDS:
+        await interaction.response.send_message("❌ Only the bot owner can use this!", ephemeral=True)
+        return
+
+    if card_id not in CARDS:
+        await interaction.response.send_message(f"❌ Card ID `{card_id}` doesn't exist!", ephemeral=True)
+        return
+
+    card = CARDS[card_id]
+    changes = []
+
+    # Apply each change if provided
+    if image.strip():
+        if not image.startswith("http"):
+            await interaction.response.send_message("❌ Image must be a valid URL starting with `http`!", ephemeral=True)
+            return
+        old_img = card.get("image", "")
+        card["image"] = image.strip()
+        changes.append(f"🖼️ Image updated")
+
+    if ovr != -1:
+        if not OVR_MIN <= ovr <= OVR_MAX:
+            await interaction.response.send_message(f"❌ OVR must be between {OVR_MIN} and {OVR_MAX}!", ephemeral=True)
+            return
+        card["ovr"] = ovr
+        changes.append(f"💪 OVR → **{ovr}**")
+
+    if positions.strip():
+        plist, bad = parse_positions(positions)
+        if not plist:
+            await interaction.response.send_message(
+                f"❌ `{bad or positions}` isn't valid. Use: {', '.join(VALID_POSITIONS)}", ephemeral=True)
+            return
+        card["position"] = plist[0]
+        if len(plist) > 1:
+            card["positions"] = plist
+        else:
+            card.pop("positions", None)
+        changes.append(f"📍 Positions → **{'/'.join(plist)}** (main: {plist[0]})")
+
+    stat_map = {"pac": pac, "sho": sho, "pas": pas, "dri": dri, "def": defense, "phy": phy}
+    stat_labels = {"pac": "PAC", "sho": "SHO", "pas": "PAS", "dri": "DRI", "def": "DEF", "phy": "PHY"}
+    for key, val in stat_map.items():
+        if val != -1:
+            if not 1 <= val <= 99:
+                await interaction.response.send_message(f"❌ {key.upper()} must be between 1 and 99!", ephemeral=True)
+                return
+            card[key] = val
+            changes.append(f"📊 {stat_labels[key]} → **{val}**")
+
+    if not changes:
+        await interaction.response.send_message("⚠️ No changes made — provide at least one value to update.", ephemeral=True)
+        return
+
+    # Save back to CARDS (in-memory update)
+    CARDS[card_id] = card
+
+    # Persist to disk so it survives bot restarts
+    persist_card(card_id, card)
+
+    # Build confirmation embed
+    stars = STAR_MAP.get(card.get("stars")) if card.get("stars") else None
+    embed = discord.Embed(
+        title=f"✅  CARD UPDATED — {card['name'].upper()}",
+        description=(f"{stars}  ·  " if stars else "") + f"Value {COIN} **{card_value(card):,}**",
+        color=C_BLUE
+    )
+    set_card_image(embed, card)
+
+    embed.add_field(
+        name="📝 Changes Applied",
+        value="\n".join(changes),
+        inline=False
+    )
+
+    # Show current full stats after update
+    stats = _card_stats_text(card)
+    if stats:
+        embed.add_field(name=f"📊 Current Stats  ·  OVR **{card['ovr']}**", value=stats, inline=False)
+    embed.set_footer(text=f"Card ID: {card_id}  ·  Saved permanently ✅")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+# ─── /catalog  (b catalog) ────────────────────────────────────────────────────
+# Browsable list of every card, highest OVR first, with Filter / Sort buttons.
+# Uses Components V2 (needs discord.py 2.6+) so each card gets its own thumbnail.
+_CAT_PER_PAGE = 5
+_CAT_SORTS = {
+    "ovr_desc": ("Highest OVR", lambda x: (-x[1]["ovr"], x[0])),
+    "ovr_asc":  ("Lowest OVR",  lambda x: (x[1]["ovr"], x[0])),
+    "name":     ("Name (A-Z)",  lambda x: (x[1]["name"].lower(), x[0])),
+    "id":       ("Card ID",     lambda x: x[0]),
+}
+# filter label -> (min OVR, max OVR)
+_CAT_FILTERS = {
+    "All": (0, 999), "95-99": (95, 99), "90-94": (90, 94), "85-89": (85, 89), "80-84": (80, 84),
+    "75-79": (75, 79), "65-74": (65, 74), "Below 65": (0, 64),
+}
+
+class CatalogView(discord.ui.LayoutView):
+    def __init__(self, user_id: int):
+        super().__init__(timeout=300)
+        self.user_id = user_id
+        self.ovr_f   = "All"
+        self.sort    = "ovr_desc"
+        self.page    = 0
+        self.mode    = None            # None | "filter" | "sort"  (which picker is open)
+        self.message = None
+        self._build()
+
+    def _cards(self):
+        lo, hi = _CAT_FILTERS[self.ovr_f]
+        items = [(cid, c) for cid, c in CARDS.items() if lo <= c.get("ovr", 0) <= hi]
+        items.sort(key=_CAT_SORTS[self.sort][1])
+        return items
+
+    def _build(self):
+        self.clear_items()
+        self._art = []
+        items = self._cards()
+        pages = max(1, -(-len(items) // _CAT_PER_PAGE))
+        self.page = max(0, min(self.page, pages - 1))
+        chunk = items[self.page * _CAT_PER_PAGE:(self.page + 1) * _CAT_PER_PAGE]
+
+        head = discord.ui.TextDisplay(
+            "## 🃏  Card Catalog\n"
+            "Browse every card and its values.\n"
+            "Use `b cardinfo <id>` to open a card.")
+        try:
+            av = bot.user.display_avatar.url
+            top = discord.ui.Section(head, accessory=discord.ui.Thumbnail(av))
+        except Exception:
+            top = head
+
+        b_filter = discord.ui.Button(label="Filter", emoji="🔍", style=discord.ButtonStyle.secondary)
+        b_sort   = discord.ui.Button(label="Sort",   emoji="🔢", style=discord.ButtonStyle.secondary)
+        b_filter.callback = self._toggle("filter")
+        b_sort.callback   = self._toggle("sort")
+
+        kids = [top, discord.ui.Separator(), discord.ui.ActionRow(b_filter, b_sort)]
+
+        if self.mode == "filter":
+            sel = discord.ui.Select(placeholder="Filter by OVR", options=[
+                discord.SelectOption(label=("All cards" if r == "All" else f"OVR {r}"), value=r,
+                                     default=(r == self.ovr_f)) for r in _CAT_FILTERS])
+            sel.callback = self._pick("ovr_f", sel)
+            kids.append(discord.ui.ActionRow(sel))
+        elif self.mode == "sort":
+            sel = discord.ui.Select(placeholder="Sort by", options=[
+                discord.SelectOption(label=v[0], value=k, default=(k == self.sort))
+                for k, v in _CAT_SORTS.items()])
+            sel.callback = self._pick("sort", sel)
+            kids.append(discord.ui.ActionRow(sel))
+
+        shown = "All" if self.ovr_f == "All" else f"OVR {self.ovr_f}"
+        kids.append(discord.ui.TextDisplay(
+            f"Filter: **{shown}** • Sort: **{_CAT_SORTS[self.sort][0]}** • {len(items)} cards"))
+        kids.append(discord.ui.Separator())
+
+        if not chunk:
+            kids.append(discord.ui.TextDisplay("*No cards match this filter.*"))
+        for n, (cid, c) in enumerate(chunk, start=self.page * _CAT_PER_PAGE + 1):
+            txt = discord.ui.TextDisplay(
+                f"### {n}. {c['name']}\n"
+                f"`{pos_label(c)}` • `OVR {c['ovr']}` • `ID:{cid}`\n"
+                f"Value: {COIN} **{card_value(c):,}** • Quick sell: {COIN} **{int(card_value(c) * MULTISELL_RATE):,}**")
+            art_url, art_file = card_art(c, cid)
+            if art_file is not None:
+                self._art.append(art_file)
+            if art_url:
+                kids.append(discord.ui.Section(txt, accessory=discord.ui.Thumbnail(art_url)))
+            else:
+                kids.append(txt)
+
+        prev = discord.ui.Button(emoji="◀️", style=discord.ButtonStyle.primary, disabled=self.page <= 0)
+        lbl  = discord.ui.Button(label=f"{self.page + 1}/{pages}", style=discord.ButtonStyle.secondary, disabled=True)
+        nxt  = discord.ui.Button(emoji="▶️", style=discord.ButtonStyle.primary, disabled=self.page >= pages - 1)
+        prev.callback = self._turn(-1)
+        nxt.callback  = self._turn(+1)
+        kids.append(discord.ui.Separator())
+        kids.append(discord.ui.ActionRow(prev, lbl, nxt))
+
+        self.add_item(discord.ui.Container(*kids, accent_colour=C_BLUE))
+
+    def files(self):
+        """Generated art for this page's cards that have no image URL."""
+        return list(self._art)
+
+    # ── callbacks ──
+    def _toggle(self, mode):
+        async def cb(i: discord.Interaction):
+            self.mode = None if self.mode == mode else mode
+            self._build()
+            await i.response.edit_message(view=self, attachments=self.files())
+        return cb
+
+    def _pick(self, attr, sel):
+        async def cb(i: discord.Interaction):
+            setattr(self, attr, sel.values[0])
+            self.page, self.mode = 0, None
+            self._build()
+            await i.response.edit_message(view=self, attachments=self.files())
+        return cb
+
+    def _turn(self, d):
+        async def cb(i: discord.Interaction):
+            self.page += d
+            self._build()
+            await i.response.edit_message(view=self, attachments=self.files())
+        return cb
+
+    async def interaction_check(self, i: discord.Interaction) -> bool:
+        if i.user.id != self.user_id:
+            await i.response.send_message("❌ This isn't your catalog — run `b catalog` yourself.", ephemeral=True)
+            return False
+        return True
+
+    async def on_timeout(self):
+        for child in self.walk_children():
+            if hasattr(child, "disabled"):
+                child.disabled = True
+        if self.message:
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                pass
+
+@tree.command(name="catalog", description="Browse every card and its values (highest OVR first)")
+@app_commands.describe(card="Card name — opens that card directly")
+async def slash_catalog(interaction: discord.Interaction, card: str = ""):
+    q = card.strip().lower()
+    if q:
+        hits = [(cid, c) for cid, c in CARDS.items() if q in c["name"].lower()]
+        if not hits:
+            await interaction.response.send_message(f"❌ No card matching `{card}`.", ephemeral=True)
+            return
+        hits.sort(key=lambda x: (x[1]["name"].lower() != q, -x[1]["ovr"]))
+        cid, c = hits[0]
+        emb = card_embed(c, cid=cid)
+        await interaction.response.send_message(embed=emb)
+        return
+    view = CatalogView(interaction.user.id)
+    sent = await interaction.response.send_message(view=view, files=view.files())
+    if isinstance(sent, discord.Message):              # "b catalog" (prefix) returns the message
+        view.message = sent
+    elif hasattr(interaction, "original_response"):    # real slash command
+        try:
+            view.message = await interaction.original_response()
+        except Exception:
+            pass
+
+# ══════════════════════════════════════════════════════════════════════════════
+# ARENA LEADERBOARD
+# ══════════════════════════════════════════════════════════════════════════════
+
+_LB_NAME_CACHE: dict = {}
+
+async def _lb_username(interaction, uid: str) -> str:
+    """Discord username (e.g. kayden.ig); cached, falls back to fetching the user."""
+    if uid in _LB_NAME_CACHE:
+        return _LB_NAME_CACHE[uid]
+    u = interaction.client.get_user(int(uid))
+    if u is None:
+        try:
+            u = await asyncio.wait_for(interaction.client.fetch_user(int(uid)), timeout=2.5)
+        except Exception:
+            return f"Player {uid[-4:]}"
+    _LB_NAME_CACHE[uid] = u.name
+    return u.name
+
+LB_CATS = {
+    # key: (label, emoji, description, title)
+    "rank":         ("Rank",        "🏅", "Arena rank (ELO)",        "Rank Leaderboard"),
+    "coins":        ("Currency",    "🪙", "Coins ranking",          "Currency Leaderboard"),
+    "power":        ("Total OVR",   "💪", "Strongest team OVR",     "Total OVR Leaderboard"),
+    "wins":         ("Wins",        "🏆", "Most arena wins",        "Wins Leaderboard"),
+    "goals_scored": ("Goals",       "⚽", "Goals scored",           "Goals Leaderboard"),
+    "winrate":      ("Win Rate",    "📈", "Win rate (min 5 games)", "Win Rate Leaderboard"),
+    "cards":        ("Cards",       CARDS_EMOJI, "Collection size",        "Cards Leaderboard"),
+}
+
+def _lb_entries(data: dict) -> list:
+    out = []
+    for uid, p in data.items():
+        wins, losses, draws = p.get("wins", 0), p.get("losses", 0), p.get("draws", 0)
+        played = wins + losses + draws
+        out.append({
+            "uid": uid, "wins": wins, "losses": losses, "draws": draws, "played": played,
+            "winrate": round(wins / played * 100) if played >= 5 else 0,
+            "goals_scored": p.get("goals_scored", 0),
+            "coins": p.get("coins", 0),
+            "cards": len(p.get("cards", [])),
+            "rp": p.get("arena_rp", ARENA_START_ELO),
+            "power": max([team_total_ovr(t, p) for t in (p.get("teams") or {}).values()
+                          if isinstance(t, dict)] or [0]),
+        })
+    return out
+
+_LB_SORT = {
+    "rank":         lambda e: (-e["rp"], -e["wins"]),
+    "coins":        lambda e: (-e["coins"], -e["wins"]),
+    "power":        lambda e: (-e["power"], -e["wins"]),
+    "wins":         lambda e: (-e["wins"], -e["goals_scored"]),
+    "goals_scored": lambda e: (-e["goals_scored"], -e["wins"]),
+    "winrate":      lambda e: (-e["winrate"], -e["wins"]),
+    "cards":        lambda e: (-e["cards"], -e["wins"]),
+}
+
+def _lb_stat(cat: str, e: dict) -> str:
+    if cat == "rank":
+        r = get_rank_info(e["rp"]); return f"{r['name']} · {e['rp']} ELO"
+    if cat == "coins":        return f"{e['coins']:,} {COIN}"
+    if cat == "power":        return f"{e['power']} OVR"
+    if cat == "wins":         return f"{e['wins']}W · {e['losses']}L · {e['draws']}D"
+    if cat == "goals_scored": return f"{e['goals_scored']} goals"
+    if cat == "winrate":      return f"{e['winrate']}% · {e['played']} played"
+    return f"{e['cards']} cards"
+
+async def _lb_embed(interaction, cat: str) -> discord.Embed:
+    label, emoji, _d, title = LB_CATS[cat]
+    entries = _lb_entries(load_data())
+    entries.sort(key=_LB_SORT[cat])
+    medals = ["🥇", "🥈", "🥉"]
+    rows = []
+    top = entries[:10]
+    names = await asyncio.gather(*(_lb_username(interaction, e["uid"]) for e in top))
+    for i, (e, name) in enumerate(zip(top, names)):
+        head = medals[i] if i < 3 else f"**#{i+1}**"
+        rows.append(f"{head} | **{name}**\n{_lb_stat(cat, e)}")
+    me = str(interaction.user.id)
+    pos = next((i + 1 for i, e in enumerate(entries) if e["uid"] == me), None)
+    embed = discord.Embed(
+        title=f"{emoji} {title}",
+        description="\n".join(rows) or "*No players yet*",
+        color=C_BLUE)
+    embed.set_footer(text=(f"Your rank: #{pos}  ·  " if pos else "") + "Pick a category below  ·  Blue Lock TCG")
+    return embed
+
+class LeaderboardView(discord.ui.View):
+    def __init__(self, interaction, cat: str):
+        super().__init__(timeout=120)
+        self.owner_id = interaction.user.id
+        self.ref = interaction
+        sel = discord.ui.Select(
+            placeholder="📊 Select leaderboard...",
+            options=[discord.SelectOption(label=v[0], value=k, description=v[2], emoji=v[1],
+                                          default=(k == cat)) for k, v in LB_CATS.items()])
+        sel.callback = self._pick
+        self.add_item(sel)
+        self.sel = sel
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("Run `/leaderboard` yourself to browse.", ephemeral=True)
+            return False
+        return True
+
+    async def _pick(self, interaction: discord.Interaction):
+        cat = self.sel.values[0]
+        for o in self.sel.options:
+            o.default = (o.value == cat)
+        # Ack within 3s FIRST (building the embed can be slow), then edit the message.
+        try:
+            await interaction.response.defer()
+        except (discord.NotFound, discord.HTTPException):
+            return
+        try:
+            embed = await _lb_embed(interaction, cat)
+            await interaction.edit_original_response(embed=embed, view=self)
+        except (discord.NotFound, discord.HTTPException):
+            pass
+
+@tree.command(name="leaderboard", description="View the Blue Lock Arena leaderboards")
+@app_commands.describe(category="What to rank by (default: rank)")
+@app_commands.choices(category=[app_commands.Choice(name=f"{'🃏' if v[1] == CARDS_EMOJI else v[1]} {v[0]}", value=k) for k, v in LB_CATS.items()])
+async def slash_leaderboard(interaction: discord.Interaction, category: str = "rank"):
+    await interaction.response.defer()
+    if category == "richest":
+        category = "coins"
+    if category not in LB_CATS:
+        category = "rank"
+    if not load_data():
+        await interaction.followup.send("📭 No players registered yet!")
+        return
+    embed = await _lb_embed(interaction, category)
+    view  = LeaderboardView(interaction, category)
+    try:
+        await interaction.followup.send(embed=embed, view=view)
+    except Exception:
+        await interaction.followup.send(embed=embed)
+
+# ─── /autoteam ───────────────────────────────────────────────────────────────
+@tree.command(name="autoteam", description="Auto-build the strongest possible 5-player team from your cards")
+@app_commands.describe(
+    team_name="Name for your team (only used the first time; default: your name)",
+    formation="Formation to use (default: the formation your team already has)"
+)
+@app_commands.choices(formation=[app_commands.Choice(name=k, value=k) for k in FORMATIONS])
+async def slash_autoteam(
+    interaction: discord.Interaction,
+    team_name: str = "",
+    formation: str = ""
+):
+    await interaction.response.defer()
+    uid = str(interaction.user.id)
+    p   = get_player(uid)
+    if not p["cards"]:
+        await interaction.followup.send(
+            "❌ You don't have any cards yet! Use `/pull` or `/dailycard` to get some first.", ephemeral=True)
+        return
+    # One team is enough: rebuild the existing (strongest) team in place, or create one named after you.
+    if p["teams"]:
+        team_name = max(p["teams"], key=lambda n: team_total_ovr(p["teams"][n], p))
+    else:
+        team_name = (team_name or interaction.user.display_name).strip()[:32] or interaction.user.display_name
+    old = p["teams"].get(team_name) or {}
+    if not formation or formation not in FORMATIONS:
+        _old_form = old.get("formation")
+        formation = _old_form if _old_form in FORMATIONS else LEGACY_FORMATIONS.get(_old_form, DEFAULT_FORMATION)
+    keys = _slot_keys(FORMATIONS[formation]["positions"])
+    p["teams"][team_name] = {
+        "formation": formation,
+        "slots":     _autofill_slots(p, keys),
+        "team_id":   old.get("team_id") or str(uuid.uuid4()),
+    }
+    save_player(uid, p)
+    await _send_team_view(interaction, p, team_name, "🤖 Auto-built from your best cards.")
+
+# ─── /createcard (Owner only) ────────────────────────────────────────────────
+@tree.command(name="createcard", description="[Owner only] Add a brand new card to the game")
+@app_commands.describe(
+    name      = "Player name",
+    ovr       = "Overall rating (65-99) — decides the card's value and pull odds",
+    position  = "Main position",
+    image     = "Card image URL (optional)",
+    extra_positions = "More positions it can play, e.g. LW,RW (optional)",
+)
+@app_commands.choices(
+    position=[
+        app_commands.Choice(name="ST — Striker",         value="ST"),
+        app_commands.Choice(name="CB — Centre Back",     value="CB"),
+        app_commands.Choice(name="CM — Centre Mid",      value="CM"),
+        app_commands.Choice(name="CAM — Attacking Mid",  value="CAM"),
+        app_commands.Choice(name="LM — Left Mid",        value="LM"),
+        app_commands.Choice(name="RM — Right Mid",       value="RM"),
+        app_commands.Choice(name="LW — Left Wing",       value="LW"),
+        app_commands.Choice(name="RW — Right Wing",      value="RW"),
+        app_commands.Choice(name="LB — Left Back",       value="LB"),
+        app_commands.Choice(name="RB — Right Back",      value="RB"),
+    ],
+)
+async def slash_createcard(
+    interaction: discord.Interaction,
+    name    : str,
+    ovr     : int,
+    position: str,
+    image   : str = "",
+    extra_positions: str = "",
+):
+    if interaction.user.id not in OWNER_IDS:
+        await interaction.response.send_message("❌ Only the bot owner can create cards!", ephemeral=True)
+        return
+    positions, bad = parse_positions(extra_positions, position)
+    if positions is None:
+        await interaction.response.send_message(
+            f"❌ `{bad}` isn't a position. Use: {', '.join(VALID_POSITIONS)}", ephemeral=True)
+        return
+    if not OVR_MIN <= ovr <= OVR_MAX:
+        await interaction.response.send_message(f"❌ OVR must be between {OVR_MIN} and {OVR_MAX}!", ephemeral=True)
+        return
+    if image and not image.startswith("http"):
+        await interaction.response.send_message("❌ Image must be a valid URL starting with `http`!", ephemeral=True)
+        return
+
+    # Generate next available card ID
+    new_id = max(CARDS.keys()) + 1
+
+    # Build card entry
+    new_card = {
+        "name":     name.strip(),
+        "position": position,
+        "image":    image.strip(),
+        "ovr":      ovr,
+    }
+    if len(positions) > 1:
+        new_card["positions"] = positions          # position stays the main one
+
+    # Add to live CARDS dict (takes effect immediately)
+    CARDS[new_id] = new_card
+    CARDS_RAW[new_id] = new_card
+
+    # Persist to disk so it survives bot restarts
+    persist_card(new_id, new_card)
+
+    # Build preview embed
+    embed = card_embed(new_card, cid=new_id, title_prefix="✨  NEW CARD — ")
+    embed.set_footer(text=f"Card ID: {new_id}  ·  Saved permanently ✅")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+# ── On Ready — sync slash commands to guild ────────────────────────────────────
+@bot.event
+async def on_ready():
+    try:
+        _migrate_all_teams()
+    except Exception as e:
+        print(f"[migrate] team upgrade failed: {type(e).__name__}: {e}")
+    try:
+        # Hide owner/admin slash commands from ordinary members in Discord's command picker.
+        # The existing OWNER_IDS checks remain the actual authorization layer.
+        _owner_command_names = {
+            "seasonend", "createcode", "deletecode", "listcodes", "editcard", "createcard",
+            "removecard", "wipeteams", "ban", "unban", "banlist",
+            "additem", "removeitem", "addcard", "removeusercard",
+            "addcoins", "removecoins", "setcoins", "inventory", "clearinventory",
+        }
+        for _cmd_name in _owner_command_names:
+            _cmd = tree.get_command(_cmd_name)
+            if _cmd is not None:
+                _cmd.default_permissions = discord.Permissions(administrator=True)
+    except Exception as e:
+        print(f"[commands] owner visibility setup failed: {type(e).__name__}: {e}")
+    try:
+        # Sync as GLOBAL commands so they also work in the bot's DMs, and wipe the old
+        # guild-only copies so every command doesn't show up twice in the server.
+        tree.clear_commands(guild=MY_GUILD)
+        await tree.sync(guild=MY_GUILD)
+        synced = await tree.sync()
+        print(f"✅ Logged in as {bot.user}  ·  {len(synced)} commands synced globally (servers + DMs)")
+    except Exception as e:
+        print(f"❌ Sync failed: {e}")
+
+# ─── /removecard (Owner only) ─────────────────────────────────────────────────
+@tree.command(name="removecard", description="[Owner] Remove a card from the database — leave card_id empty to list them")
+@app_commands.describe(
+    card_id = "ID of the card to remove (leave empty to list every card, highest OVR first)",
+    confirm = "Set True to actually delete. Without it you only get a preview."
+)
+async def slash_removecard(interaction: discord.Interaction, card_id: int = 0, confirm: bool = False):
+    if interaction.user.id not in OWNER_IDS:
+        await interaction.response.send_message("❌ Owner only!", ephemeral=True)
+        return
+
+    # ── No card chosen: list every card so the owner can pick ──
+    if card_id == 0:
+        pool = sorted(CARDS.items(), key=lambda x: (-x[1]["ovr"], x[0]))
+        lines = [f"`{cid:>3}`  **{c['name']}**  ·  {c['position']}  ·  OVR {c['ovr']}" for cid, c in pool]
+        text, shown = "", 0
+        for ln in lines:
+            if len(text) + len(ln) + 1 > 3800:
+                break
+            text += ln + "\n"
+            shown += 1
+        if shown < len(lines):
+            text += f"*…and {len(lines) - shown} more*"
+        embed = discord.Embed(title=f"🗑️  ALL CARDS  ({len(pool)})", description=text or "No cards.", color=C_BLUE)
+        embed.set_footer(text="Remove one:  /removecard card_id:<id>")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+        return
+
+    # ── Validate the chosen card ──
+    if card_id not in CARDS:
+        await interaction.response.send_message(f"❌ Card ID `{card_id}` doesn't exist!", ephemeral=True)
+        return
+    card = CARDS[card_id]
+    if len(CARDS) <= 1:
+        await interaction.response.send_message(
+            f"❌ **{card['name']}** is the last card — removing it would break pulls and packs.\n"
+            f"Create another card first with `/createcard`.", ephemeral=True)
+        return
+    # ── Work out the impact ──
+    data   = load_data()
+    market = load_market()
+    owners = copies = in_teams = offers = 0
+    for p in data.values():
+        n = sum(1 for x in p.get("cards", []) if x == card_id)
+        if n:
+            owners += 1
+            copies += n
+        for t in (p.get("teams") or {}).values():
+            if isinstance(t, dict) and card_id in (t.get("slots") or {}).values():
+                in_teams += 1
+        offers += sum(1 for o in (p.get("trade_offers") or {}).values()
+                      if o.get("your_card") == card_id or o.get("their_card") == card_id)
+    listings = [lid for lid, l in market.items() if l.get("card_id") == card_id]
+
+    impact = (
+        f"👥 Players owning it: **{owners}**  ({copies} copies)\n"
+        f"🏟️ Teams using it: **{in_teams}**\n"
+        f"🛒 Market listings: **{len(listings)}**\n"
+        f"🔄 Trade offers: **{offers}**"
+    )
+
+    if not confirm:
+        embed = discord.Embed(
+            title=f"⚠️  Remove {card['name']}?",
+            description=f"ID `{card_id}`  ·  OVR {card['ovr']}\n\n"
+                        f"This will delete it from the database and from every player.\n\n{impact}",
+            color=C_RED
+        )
+        set_card_image(embed, card)
+        embed.set_footer(text=f"To confirm:  /removecard card_id:{card_id} confirm:True")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+        return
+
+    # ── Delete everywhere ──
+    for p in data.values():
+        if "cards" in p:
+            p["cards"] = [x for x in p["cards"] if x != card_id]
+        for t in (p.get("teams") or {}).values():
+            if isinstance(t, dict) and isinstance(t.get("slots"), dict):
+                t["slots"] = {k: v for k, v in t["slots"].items() if v != card_id}
+        if isinstance(p.get("card_levels"), dict):
+            p["card_levels"].pop(str(card_id), None)
+        if isinstance(p.get("trade_offers"), dict):
+            p["trade_offers"] = {oid: o for oid, o in p["trade_offers"].items()
+                                 if o.get("your_card") != card_id and o.get("their_card") != card_id}
+    save_data(data)
+
+    for lid in listings:
+        market.pop(lid, None)
+    save_market(market)
+
+    CARDS.pop(card_id, None)
+    CARDS_RAW.pop(card_id, None)
+    persist_card_removal(card_id)
+
+    embed = discord.Embed(
+        title=f"🗑️  Card Removed — {card['name']}",
+        description=f"ID `{card_id}` has been permanently deleted.\n\n"
+                    f"**Cleaned up:**\n{impact}",
+        color=C_GREEN
+    )
+    embed.set_footer(text="Saved permanently ✅")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# CARDS / PULL / TEAMS
+# ══════════════════════════════════════════════════════════════════════════════
+def _chunk_fields(embed, name, lines, limit=1000):
+    cur, first = "", True
+    for ln in lines:
+        if len(cur) + len(ln) + 1 > limit:
+            embed.add_field(name=name if first else name + " (cont.)", value=cur, inline=False)
+            cur, first = "", False
+        cur += ln + "\n"
+    if cur:
+        embed.add_field(name=name if first else name + " (cont.)", value=cur, inline=False)
+
+# ─── /cards ───────────────────────────────────────────────────────────────────
+_CARDS_PER_PAGE = 15
+
+def _cards_pages(p, copies, owner_name: str) -> list:
+    """One line per physical copy: serial, name, position, OVR and the card ID used by commands."""
+    rows = [(sid, cid) for sid, cid in copies if cid in CARDS]
+    rows.sort(key=lambda r: (-get_copy_ovr(p, r[0], r[1]), r[1], _serial_num(r[0])))
+    uniq = len({cid for _, cid in rows})
+    items = []
+    for sid, cid in rows:
+        c = CARDS[cid]
+        st = get_copy_level(p, sid) - 1
+        items.append(("row", f"`{sid}` **{c['name']}** `{pos_label(c)}` **{get_copy_ovr(p, sid, cid)}**"
+                             f"{f' {star_bar(st)}' if st > 0 else ''} `#{cid}`"))
+    pages, cur, n = [], [], 0
+    for kind, text in items:
+        if kind == "row" and n >= _CARDS_PER_PAGE:
+            pages.append(cur); cur, n = [], 0
+        if kind == "hdr" and n >= _CARDS_PER_PAGE - 1:
+            pages.append(cur); cur, n = [], 0
+        cur.append((kind, text))
+        n += 1
+    if cur:
+        pages.append(cur)
+    embeds = []
+    for i, pg in enumerate(pages, 1):
+        body = "\n".join(t for _, t in pg).strip("\n")
+        e = discord.Embed(title=f"{CARDS_EMOJI}  {owner_name}'s Cards",
+                          description=f"**{len(rows)}** cards  ·  **{uniq}** unique\n{body}", color=C_BLUE)
+        e.set_footer(text=f"Page {i}/{len(pages)}  ·  ID = this copy's Collection ID · #id = Catalog ID")
+        embeds.append(e)
+    return embeds
+
+class CardsView(discord.ui.View):
+    def __init__(self, user_id: int, pages: list):
+        super().__init__(timeout=180)
+        self.user_id, self.pages, self.page = user_id, pages, 0
+        self.prev_b = discord.ui.Button(label="◀ Prev", style=discord.ButtonStyle.secondary)
+        self.next_b = discord.ui.Button(label="Next ▶", style=discord.ButtonStyle.primary)
+        self.prev_b.callback, self.next_b.callback = self._prev, self._next
+        self.add_item(self.prev_b); self.add_item(self.next_b)
+        self._sync()
+
+    def _sync(self):
+        self.prev_b.disabled = self.page <= 0
+        self.next_b.disabled = self.page >= len(self.pages) - 1
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("Run `/cards` yourself to flip pages.", ephemeral=True)
+            return False
+        return True
+
+    async def _go(self, interaction: discord.Interaction, delta: int):
+        self.page = max(0, min(len(self.pages) - 1, self.page + delta))
+        self._sync()
+        await interaction.response.edit_message(embed=self.pages[self.page], view=self)
+
+    async def _prev(self, interaction: discord.Interaction):
+        await self._go(interaction, -1)
+
+    async def _next(self, interaction: discord.Interaction):
+        await self._go(interaction, +1)
+
+@tree.command(name="cards", description="View your card collection (every copy has its own Collection ID)")
+async def slash_cards(interaction: discord.Interaction):
+    uid = str(interaction.user.id)
+    if uid not in load_data():
+        await interaction.response.send_message("Use `/start` first!", ephemeral=True)
+        return
+    p, copies = get_player_copies(uid)
+    if not copies:
+        await interaction.response.send_message("📭 No cards yet — try `/pull`, `/dailycard` or `/packs`.", ephemeral=True)
+        return
+    pages = _cards_pages(p, copies, interaction.user.display_name)
+    if len(pages) == 1:
+        await interaction.response.send_message(embed=pages[0])
+        return
+    view = CardsView(interaction.user.id, pages)
+    try:
+        await interaction.response.send_message(embed=pages[0], view=view)
+    except Exception:
+        await interaction.response.send_message(embed=pages[0])
+
+# ─── /collection (replaces /inventory) ────────────────────────────────────────
+_COLLECTION_PER_PAGE = 10
+
+def _collection_pages(p, target) -> list:
+    """Collection pages: one numbered row per physical copy, highest OVR first.
+    Row:  N - Name • POS • RANK ovr • ID sid ⭐⭐  (T)      (T = copy your teams use)"""
+    rows = [(sid, cid) for sid, cid in p.get("copies", {}).items() if cid in CARDS]
+    rows.sort(key=lambda r: (-get_copy_ovr(p, r[0], r[1]), _serial_num(r[0])))   # high OVR -> low OVR (ties: lowest ID)
+    total = len(rows)
+    title = f"{target.display_name}'s Collection"
+    if not rows:
+        return [discord.Embed(title=title, description="*No cards yet*", color=C_BLUE)]
+    # (T): teams play your best copy of a card (highest stars, then lowest ID) -> mark that copy
+    in_team = set()
+    for t in (p.get("teams") or {}).values():
+        if isinstance(t, dict):
+            in_team.update(c for c in (t.get("slots") or {}).values() if c)
+    team_copy = {}
+    for sid, cid in rows:
+        if cid in in_team:
+            cur = team_copy.get(cid)
+            if cur is None or get_copy_level(p, sid) > get_copy_level(p, cur):
+                team_copy[cid] = sid
+    team_sids = set(team_copy.values())
+    n_pages = (total + _COLLECTION_PER_PAGE - 1) // _COLLECTION_PER_PAGE
+    pages = []
+    for start in range(0, total, _COLLECTION_PER_PAGE):
+        lines = []
+        for n, (sid, cid) in enumerate(rows[start:start + _COLLECTION_PER_PAGE], start + 1):
+            c     = CARDS[cid]
+            stars = get_copy_level(p, sid) - 1
+            line  = (f"`{n}` - **{c['name']}** • `{pos_label(c)}` • `RANK {get_copy_ovr(p, sid, cid)}` • `ID {sid}`"
+                     + (" " + "⭐" * stars if stars > 0 else "")
+                     + (" **(T)**" if sid in team_sids else ""))
+            lines.append(line)
+        e = discord.Embed(title=title, description="\n".join(lines), color=C_BLUE)
+        e.set_footer(text=f"Page {len(pages) + 1} of {n_pages}")
+        pages.append(e)
+    return pages
+
+class CollectionView(discord.ui.View):
+    def __init__(self, user_id: int, pages: list):
+        super().__init__(timeout=180)
+        self.user_id, self.pages, self.page = user_id, pages, 0
+        self.prev_b = discord.ui.Button(emoji="⏪", style=discord.ButtonStyle.primary)
+        self.next_b = discord.ui.Button(emoji="⏩", style=discord.ButtonStyle.primary)
+        self.prev_b.callback = self._prev
+        self.next_b.callback = self._next
+        self.add_item(self.prev_b); self.add_item(self.next_b)
+        self._sync()
+
+    def _sync(self):
+        self.prev_b.disabled = self.page <= 0
+        self.next_b.disabled = self.page >= len(self.pages) - 1
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("Run `/collection` yourself to flip pages.", ephemeral=True)
+            return False
+        return True
+
+    async def _show(self, interaction: discord.Interaction, page: int):
+        self.page = max(0, min(len(self.pages) - 1, page))
+        self._sync()
+        await interaction.response.edit_message(embed=self.pages[self.page], view=self)
+
+    async def _prev(self, interaction): await self._show(interaction, self.page - 1)
+    async def _next(self, interaction): await self._show(interaction, self.page + 1)
+
+@tree.command(name="collection", description="View a player's card collection")
+@app_commands.describe(member="Player to view (leave blank for yourself)")
+async def slash_collection(interaction: discord.Interaction, member: MemberOrUser = None):
+    target = member or interaction.user
+    p = load_data().get(str(target.id))
+    if not isinstance(p, dict):
+        await interaction.response.send_message(
+            "❌ That player hasn't started yet." if member else "Use `/start` first!", ephemeral=True)
+        return
+    if _sync_copies(p):
+        save_player(str(target.id), p)
+    pages = _collection_pages(p, target)
+    if len(pages) == 1:
+        await interaction.response.send_message(embed=pages[0])
+        return
+    view = CollectionView(interaction.user.id, pages)
+    try:
+        await interaction.response.send_message(embed=pages[0], view=view)
+    except Exception:
+        await interaction.response.send_message(embed=pages[0])
+
+# ─── /pull ────────────────────────────────────────────────────────────────────
+@tree.command(name="pull", description=f"Pull a random card ({PULL_COST} coins, {PULL_LIMIT} per 24h)")
+async def slash_pull(interaction: discord.Interaction):
+    import time
+    uid = str(interaction.user.id)
+    if uid not in load_data():
+        await interaction.response.send_message("Use `/start` first!", ephemeral=True)
+        return
+    p = get_player(uid)
+    now = time.time()
+    if now - p.get("last_pull_reset", 0) >= PULL_RESET:
+        p["pull_count"] = 0
+        p["last_pull_reset"] = now
+    if p.get("pull_count", 0) >= PULL_LIMIT:
+        left = PULL_RESET - (now - p["last_pull_reset"])
+        await interaction.response.send_message(
+            f"⏰ Pull limit reached ({PULL_LIMIT}/{PULL_LIMIT}). Resets in **{int(left // 3600)}h {int(left % 3600 // 60)}m**.",
+            ephemeral=True)
+        return
+    if p["coins"] < PULL_COST:
+        await interaction.response.send_message(
+            f"❌ Need **{PULL_COST:,}{COIN}**, you have **{p['coins']:,}{COIN}**.", ephemeral=True)
+        return
+    cid = _pull_from_tiers(PULL_ODDS)
+    p["coins"] -= PULL_COST
+    p["pull_count"] = p.get("pull_count", 0) + 1
+    p["cards"].append(cid)
+    save_player(uid, p)
+    embed = card_embed(CARDS[cid], cid=cid, title_prefix="🎴 PULL — ")
+    embed.set_footer(text=f"Pulls: {p['pull_count']}/{PULL_LIMIT} · Balance: {p['coins']:,} coins · Card #{cid}")
+    await interaction.response.send_message(embed=embed)
+
+# ─── team helpers (5v5) ───────────────────────────────────────────────────────
+def _slot_keys(positions):
+    """['CB','CB','CM'] -> ['CB','CB1','CM']  (same key scheme the bot always used)."""
+    keys = []
+    for i, pos in enumerate(positions):
+        keys.append(pos if pos not in keys else f"{pos}{i}")
+    return keys
+
+def _reseat(old_slots: dict, keys: list, ovr_of) -> dict:
+    """Seat cards from old_slots into new slot keys: same slot keeps its card, then best
+    position match, then the strongest card left over. Extra cards are simply left out."""
+    old = {k: c for k, c in (old_slots or {}).items() if c and c in CARDS}
+    pool = list(old.values())                       # keeps duplicates (several copies)
+    slots = {k: None for k in keys}
+    for k in keys:                                   # 1) unchanged slot keeps its card
+        if old.get(k) in pool:
+            slots[k] = old[k]; pool.remove(old[k])
+    for k in keys:                                   # 2) same position, strongest first
+        if slots[k] is None:
+            m = [c for c in pool if _slot_pos(k) in card_positions(CARDS[c])]
+            if m:
+                c = max(m, key=ovr_of); slots[k] = c; pool.remove(c)
+    for k in keys:                                   # 3) anyone left
+        if slots[k] is None and pool:
+            c = max(pool, key=ovr_of); slots[k] = c; pool.remove(c)
+    return slots
+
+def _fix_team(team: dict, p: dict = None):
+    """Make a team's slots match its formation (upgrades old 6-player teams to 5v5)."""
+    name = team.get("formation")
+    if name not in FORMATIONS:
+        name = LEGACY_FORMATIONS.get(name, DEFAULT_FORMATION)
+        team["formation"] = name
+    keys = _slot_keys(FORMATIONS[name]["positions"])
+    olds = team.get("slots") or {}
+    if list(olds) == keys:
+        return olds
+    ovr_of = (lambda c: get_card_ovr(p, c)) if p else (lambda c: CARDS[c]["ovr"])
+    return _reseat(olds, keys, ovr_of)
+
+def _autofill_slots(p: dict, keys: list) -> dict:
+    """Best lineup from the player's cards (one copy of each card): exact position first, then anyone."""
+    from collections import Counter
+    unique = [c for c in Counter(p.get("cards", [])) if c in CARDS]
+    ovr = lambda c: get_card_ovr(p, c)
+    slots, used = {k: None for k in keys}, set()
+    for k in keys:                                   # pass 1: exact position
+        c = [cid for cid in unique if cid not in used and _slot_pos(k) in card_positions(CARDS[cid])]
+        if c:
+            slots[k] = max(c, key=ovr); used.add(slots[k])
+    for k in keys:                                   # pass 2: any remaining card
+        if slots[k] is None:
+            c = [cid for cid in unique if cid not in used]
+            if c:
+                slots[k] = max(c, key=ovr); used.add(slots[k])
+    return slots
+
+def _migrate_all_teams():
+    """One-time upgrade of every saved team to 5v5 + the new formation names (backs up first)."""
+    import shutil, time
+    data = load_data()
+    changed = 0
+    for pl in data.values():
+        if not isinstance(pl, dict):
+            continue
+        for t in (pl.get("teams") or {}).values():
+            if not isinstance(t, dict):
+                continue
+            before_form, before_slots = t.get("formation"), dict(t.get("slots") or {})
+            new_slots = _fix_team(t, pl)
+            if t.get("formation") != before_form or new_slots != before_slots:
+                t["slots"] = new_slots
+                changed += 1
+    if changed:
+        try:
+            shutil.copyfile(DATA_FILE, f"{DATA_FILE}.bak-{int(time.time())}")
+        except Exception as e:
+            print(f"[migrate] backup failed ({type(e).__name__}) — upgrade skipped")
+            return
+        save_data(data)
+        print(f"✅ Upgraded {changed} team(s) to 5v5")
+
+def _slot_pos(key: str) -> str:
+    return key.rstrip("0123456789")
+
+def _team_lines(team, p):
+    out = []
+    for key, cid in team.get("slots", {}).items():
+        if cid and cid in CARDS:
+            c = CARDS[cid]
+            fit = slot_fit(cid, key)
+            out.append(f"`{key}` **{c['name']}** OVR **{slot_card_ovr(p, cid, key)}** `{fit:+d}`")
+        else:
+            out.append(f"⚠️ `{key}` *empty*")
+    return out
+
+
+# ─── Team pitch view (image) ──────────────────────────────────────────────────
+import hashlib as _hashlib
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_IMG_CACHE_DIR = os.path.join(_HERE, "img_cache")
+try:
+    from config import PITCH_IMAGE
+except ImportError:
+    PITCH_IMAGE = ""
+try:
+    from config import NEON_PITCH          # True = blue neon pitch (default) · False = use pitch.jpg / PITCH_IMAGE
+except ImportError:
+    NEON_PITCH = True
+
+async def _refresh_discord_url(url: str):
+    """Get a fresh signed link for an expired cdn.discordapp.com attachment URL (uses the bot token)."""
+    if "discordapp.com/attachments/" not in url and "discordapp.net/attachments/" not in url:
+        return None
+    try:
+        from discord.http import Route
+        res = await bot.http.request(Route("POST", "/attachments/refresh-urls"),
+                                     json={"attachment_urls": [url]})
+        items = (res or {}).get("refreshed_urls") or []
+        return items[0].get("refreshed") if items else None
+    except Exception as e:
+        print(f"[teamview] url refresh failed: {type(e).__name__}: {e}")
+        return None
+
+async def _fetch_image(url: str):
+    """Download an image once and cache it on disk (keyed by the URL without its
+    expiring ?ex=...&hm=... part), so Discord links that expire keep working."""
+    if not url or not url.startswith("http"):
+        return None
+    key  = _hashlib.sha1(url.split("?")[0].encode()).hexdigest()
+    path = os.path.join(_IMG_CACHE_DIR, key + ".img")
+    try:
+        if os.path.exists(path):
+            return Image.open(path).convert("RGBA")
+    except Exception:
+        pass
+    try:
+        import aiohttp
+
+        async def _download(u):
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as sess:
+                async with sess.get(u) as r:
+                    return await r.read() if r.status == 200 else None
+
+        data = await _download(url)
+        if data is None:
+            # Expired Discord attachment link: ask Discord for a fresh signed link and retry
+            fresh = await _refresh_discord_url(url)
+            if fresh:
+                data = await _download(fresh)
+        if data is None:
+            return None
+        im = Image.open(io.BytesIO(data)); im.load()
+        os.makedirs(_IMG_CACHE_DIR, exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+        return im.convert("RGBA")
+    except Exception as e:
+        print(f"[teamview] image fetch failed: {type(e).__name__}")
+        return None
+
+async def _load_pitch_bg():
+    """pitch.jpg next to the bot wins; else PITCH_IMAGE url from config; else None."""
+    local = os.path.join(_HERE, "pitch.jpg")
+    try:
+        if os.path.exists(local):
+            return Image.open(local).convert("RGB")
+    except Exception:
+        pass
+    im = await _fetch_image(PITCH_IMAGE)
+    return im.convert("RGB") if im else None
+
+_PV_ROW  = {"ST": 0, "LW": 0, "RW": 0, "CAM": 1, "CM": 2, "LM": 2, "RM": 2, "CB": 3, "LB": 3, "RB": 3}
+_PV_LEFT, _PV_RIGHT = {"LW", "LM", "LB"}, {"RW", "RM", "RB"}
+
+def _pitch_layout(slot_keys):
+    """slot key -> (x 0..1, row index). Rows run attack (top) to defence (bottom)."""
+    rows = {}
+    for k in slot_keys:
+        rows.setdefault(_PV_ROW.get(_slot_pos(k), 2), []).append(k)
+    out = {}
+    for ri, r in enumerate(sorted(rows)):
+        keys  = rows[r]
+        left  = [k for k in keys if _slot_pos(k) in _PV_LEFT]
+        right = [k for k in keys if _slot_pos(k) in _PV_RIGHT]
+        mid   = [k for k in keys if k not in left and k not in right]
+        for i, k in enumerate(left):
+            out[k] = (0.15 + 0.17 * i, ri)
+        for i, k in enumerate(right):
+            out[k] = (0.85 - 0.17 * i, ri)
+        n = len(mid)
+        if n == 2:
+            step = 0.34 if r == 0 else 0.56     # attack pair close together, mid/def pairs wide
+        else:
+            step = 0.24 if n <= 3 else 0.20
+        for i, k in enumerate(mid):
+            out[k] = (0.5 + (i - (n - 1) / 2) * step, ri)
+    return out
+
+def _cover(im, w, h):
+    """Resize + centre-crop an image to exactly w x h."""
+    sc = max(w / im.width, h / im.height)
+    im = im.resize((max(1, round(im.width * sc)), max(1, round(im.height * sc))), Image.LANCZOS)
+    x, y = (im.width - w) // 2, (im.height - h) // 2
+    return im.crop((x, y, x + w, y + h))
+
+def _drawable(font, s: str, fallback: str = "Player") -> str:
+    """Drop characters the font can't draw (they'd show as empty boxes)."""
+    try:
+        nd = font.getmask("\uffff")
+        nd_key = (nd.size, bytes(nd))
+        keep = []
+        for ch in s:
+            if ch.isspace():
+                keep.append(ch); continue
+            m = font.getmask(ch)
+            if m.getbbox() and (m.size, bytes(m)) != nd_key:
+                keep.append(ch)
+        s = "".join(keep)
+    except Exception:
+        pass
+    s = " ".join(s.split())
+    return s or fallback
+
+def _neon_pitch(W, H):
+    """Blue neon stadium pitch (design space 1000 x 740, scaled to W x H)."""
+    from PIL import ImageFilter
+    import random as _rnd
+    img = Image.new("RGBA", (W, H), (3, 8, 28, 255))
+    d = ImageDraw.Draw(img)
+    for y in range(H):                                     # navy at the top -> bright blue floor
+        k = (y / H) ** 1.6
+        d.line([(0, y), (W, y)], fill=(int(4 + 8 * k), int(12 + 50 * k), int(42 + 170 * k), 255))
+    sx, sy = W / 1000, H / 740
+    P = lambda *pts: [(x * sx, y * sy) for x, y in pts]
+    col, w = (205, 225, 255, 255), max(3, int(4 * sx))
+    glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    g = ImageDraw.Draw(glow)
+    g.line(P((123, 103), (864, 103)), fill=col, width=w)                 # far box
+    g.line(P((123, 103), (0, 259)), fill=col, width=w)
+    g.line(P((864, 103), (1000, 259)), fill=col, width=w)
+    g.rectangle([420 * sx, 62 * sy, 580 * sx, 96 * sy], outline=col, width=w)   # goal area
+    g.arc([380 * sx, 70 * sy, 620 * sx, 135 * sy], 0, 180, fill=col, width=w)
+    g.line(P((0, 270), (1000, 270)), fill=col, width=w)                  # halfway line
+    g.ellipse([352 * sx, 232 * sy, 648 * sx, 312 * sy], outline=col, width=w)   # centre circle
+    g.line(P((75, 506), (925, 506)), fill=col, width=w)                  # near box
+    g.line(P((75, 506), (0, 664)), fill=col, width=w)
+    g.line(P((925, 506), (1000, 664)), fill=col, width=w)
+    g.arc([300 * sx, 440 * sy, 700 * sx, 545 * sy], 180, 360, fill=col, width=w)
+    g.line(P((300, 623), (700, 623)), fill=col, width=w)
+    g.line(P((0, 722), (1000, 722)), fill=col, width=w)
+    img = Image.alpha_composite(img, glow.filter(ImageFilter.GaussianBlur(7 * sx)))
+    img = Image.alpha_composite(img, glow)
+    r = _rnd.Random(7)
+    lights = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ld = ImageDraw.Draw(lights)
+    for _ in range(300):                                   # crowd / stadium lights along the top
+        x, y, rad = r.uniform(0, W), r.uniform(4, 120) * sy, r.uniform(1.2, 3.6) * sx
+        ld.ellipse((x - rad, y - rad, x + rad, y + rad), fill=(110, 165, 255, r.randint(80, 230)))
+    return Image.alpha_composite(img, lights.filter(ImageFilter.GaussianBlur(1.1)))
+
+def _draw_pv_card(canvas, cx, pill_y, cw, ch, slot_pos, card, card_img):
+    """Full card art with a position pill underneath (green outline = natural, orange = out of position)."""
+    from PIL import ImageFilter
+    ph = max(28, int(ch * 0.145))
+    top = int(pill_y - ph / 2 - ch + ph * 0.28)
+    x0 = int(cx - cw / 2)
+    if card is None:
+        ImageDraw.Draw(canvas).rounded_rectangle((x0, top, x0 + cw, top + ch), radius=cw // 12,
+                                                 outline=(90, 110, 160, 170), width=3)
+    else:
+        art = card_img
+        if art is None:
+            try:
+                art = Image.open(io.BytesIO(render_card_art(card))).convert("RGBA")
+            except Exception:
+                art = None
+        if art is not None:
+            sc = min(cw / art.width, ch / art.height)
+            aw, ah = max(1, round(art.width * sc)), max(1, round(art.height * sc))
+            art = art.resize((aw, ah), Image.LANCZOS)
+            ax, ay = int(cx - aw / 2), top + (ch - ah)
+            sh = Image.new("RGBA", art.size, (0, 0, 0, 0))
+            sh.putalpha(art.getchannel("A").point(lambda a: int(a * .6)))
+            canvas.alpha_composite(sh.filter(ImageFilter.GaussianBlur(8)), (ax + 3, ay + 7))
+            canvas.alpha_composite(art, (ax, ay))
+    d = ImageDraw.Draw(canvas)
+    off = card is not None and slot_pos not in card_positions(card)
+    f = _arena_font(max(14, int(ph * 0.58)))
+    pw = int(d.textlength(slot_pos, font=f)) + int(ph * 1.25)
+    box = (cx - pw / 2, pill_y - ph / 2, cx + pw / 2, pill_y + ph / 2)
+    if off:
+        d.rounded_rectangle(box, radius=ph // 2, fill=(214, 138, 28, 245))
+    else:
+        d.rounded_rectangle(box, radius=ph // 2, fill=(30, 34, 52, 240), outline=(74, 214, 120, 255), width=2)
+    d.text((cx, pill_y), slot_pos, font=f, fill=(255, 255, 255), anchor="mm")
+
+def _render_team_png(team, title, subtitle, ovr_of, card_imgs, pitch_bg, avatar=None, total=None) -> bytes:
+    """Pitch picture only (name / formation / OVR live in the message text above it)."""
+    W, H = 1000, 740
+    canvas = _cover(pitch_bg.convert("RGBA"), W, H) if pitch_bg is not None else _neon_pitch(W, H)
+    slots = team.get("slots", {})
+    layout = _pitch_layout(list(slots))
+    n_rows = (max(r for _, r in layout.values()) + 1) if layout else 1
+    ys = {1: [0.62], 2: [0.36, 0.92], 3: [0.32, 0.66, 0.94]}.get(
+        n_rows, [0.32 + (0.94 - 0.32) * i / max(1, n_rows - 1) for i in range(n_rows)])
+    ch = 228
+    cw = int(ch * 0.755)
+    xs = {k: W / 2 + (x - 0.5) * W for k, (x, _) in layout.items()}
+    for k1, (_, r1) in layout.items():                     # neighbouring rows overlapping -> shrink cards
+        for k2, (_, r2) in layout.items():
+            if r2 == r1 + 1 and abs(xs[k1] - xs[k2]) < cw:
+                gap = (ys[r2] - ys[r1]) * H - int(ch * 0.145) - 6
+                ch = int(min(ch, gap))
+                cw = int(ch * 0.755)
+    for key, (x, ri) in layout.items():
+        cid = slots.get(key)
+        card = CARDS.get(cid) if cid else None
+        _draw_pv_card(canvas, xs[key], ys[ri] * H, cw, ch, _slot_pos(key), card, card_imgs.get(cid))
+    out = io.BytesIO()
+    canvas.convert("RGB").save(out, "PNG")
+    return out.getvalue()
+
+async def render_team_image(team: dict, title: str, subtitle: str, ovr_of, avatar_url: str = "", total=None) -> bytes:
+    """Pitch picture of a team: cards on the neon field, name + total OVR + formation on top."""
+    import asyncio
+    slots = team.get("slots", {})
+    cids = [c for c in dict.fromkeys(slots.values()) if c and c in CARDS]
+    imgs = await asyncio.gather(*[_fetch_image(CARDS[c].get("image", "")) for c in cids])
+    card_imgs = {c: im for c, im in zip(cids, imgs) if im is not None}
+    bg = None if NEON_PITCH else await _load_pitch_bg()
+    avatar = await _fetch_image(avatar_url) if avatar_url else None
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(None, _render_team_png, team, title, subtitle, ovr_of, card_imgs, bg, avatar, total)
+
+async def generate_pitch_image(team, team_name, formation, levels) -> bytes:
+    """Used by /autoteam. levels = {str(card_id): level}."""
+    def ovr_of(cid):
+        return CARDS[cid]["ovr"] + (min(levels.get(str(cid), 1), MAX_STARS + 1) - 1) * OVR_PER_LEVEL
+    return await render_team_image(team, team_name, formation, ovr_of)
+
+# ─── Team view: pitch + formation menu + auto-fill ───────────────────────────
+async def _team_view_data(p: dict, team_name: str, user_name: str, note: str = "", avatar_url: str = ""):
+    """-> (text parts dict, discord.File | None) for the team view."""
+    t = p["teams"][team_name]
+    t["slots"] = _fix_team(t, p)
+    form_name = t.get("formation", DEFAULT_FORMATION)
+    f = FORMATIONS[form_name]
+    total = team_total_ovr(t, p)
+    filled = sum(1 for c in t["slots"].values() if c)
+    head = (f"## 👥  {team_name}\n"
+            f"**Formation:** {form_name}  ·  `{', '.join(f['positions'])}`\n"
+            f"⚔️ Attack ×{f['atk_bonus']:.2f}  │  🛡️ Defense ×{f['def_bonus']:.2f}  │  💪 OVR **{total}**")
+    if note:
+        head = f"{note}\n" + head
+    styles = "\n".join(f"🎭 **{CARDS[c]['name']}** — {_card_style(p, c)}" for c in t["slots"].values()
+                       if c in CARDS and _card_style(p, c))
+    foot = "🟢 Green border = Natural position  │  🟠 Orange = Out of position\n-# /setslot <slot 1-5> <collection id> to swap"
+    if filled < len(t["slots"]):
+        foot = f"⚠️ {len(t['slots']) - filled} empty slot(s) — use **Auto-Fill Team** or `/setslot`.\n" + foot
+    file = None
+    try:
+        png = await render_team_image(t, team_name, form_name, lambda cid: get_card_ovr(p, cid), avatar_url, total)
+        file = discord.File(io.BytesIO(png), filename="team.png")
+    except Exception as e:
+        print(f"[teams] pitch image failed: {type(e).__name__}: {e}")
+        styles = (styles + "\n\n" if styles else "") + "\n".join(_team_lines(t, p))
+    return {"head": head, "styles": styles, "foot": foot, "form": form_name}, file
+
+class TeamView(discord.ui.LayoutView):
+    """Components-V2 team screen: details, neon pitch picture, Auto-Fill / Playstyles buttons, formation menu."""
+    def __init__(self, user_id: int, team_name: str, user_name: str, formation: str, avatar_url: str = ""):
+        super().__init__(timeout=300)
+        self.user_id, self.team_name, self.user_name = user_id, team_name, user_name
+        self.avatar_url = avatar_url
+        self.message = None
+        self.data, self.has_img = None, False
+
+    def build(self, data: dict, has_img: bool):
+        self.data, self.has_img = data, has_img
+        self.clear_items()
+        kids = [discord.ui.TextDisplay(data["head"]), discord.ui.Separator()]
+        if data["styles"]:
+            kids += [discord.ui.TextDisplay(data["styles"])]
+        if has_img:
+            gallery = discord.ui.MediaGallery()
+            gallery.add_item(media="attachment://team.png")
+            kids.append(gallery)
+        kids.append(discord.ui.TextDisplay(data["foot"]))
+        self.add_item(discord.ui.Container(*kids, accent_colour=C_BLUE))
+
+        b_fill = discord.ui.Button(label="Auto-Fill Team", emoji="🔄", style=discord.ButtonStyle.success)
+        b_ps = discord.ui.Button(label="Playstyles", emoji="▶️", style=discord.ButtonStyle.primary)
+        b_fill.callback, b_ps.callback = self._autofill, self._playstyles
+        self.add_item(discord.ui.ActionRow(b_fill, b_ps))
+        self.select = discord.ui.Select(
+            placeholder=f"Formation: {data['form']}", min_values=1, max_values=1,
+            options=[discord.SelectOption(label=k, description=", ".join(v["positions"]), default=(k == data["form"]))
+                     for k, v in FORMATIONS.items()])
+        self.select.callback = self._on_formation
+        self.add_item(discord.ui.ActionRow(self.select))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("This isn't your team — run `/teams` to open yours.", ephemeral=True)
+            return False
+        return True
+
+    async def on_timeout(self):
+        try:
+            for item in self.walk_children():
+                if hasattr(item, "disabled"):
+                    item.disabled = True
+            if self.message:
+                await self.message.edit(view=self)
+        except Exception:
+            pass
+
+    async def _redraw(self, interaction: discord.Interaction, p: dict, note: str = ""):
+        data, file = await _team_view_data(p, self.team_name, self.user_name, note, self.avatar_url)
+        self.build(data, file is not None)
+        await interaction.edit_original_response(view=self, attachments=[file] if file else [])
+
+    def _load(self):
+        p = get_player(str(self.user_id))
+        return p, (p.get("teams") or {}).get(self.team_name)
+
+    async def _autofill(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        p, t = self._load()
+        if not t:
+            await interaction.followup.send("❌ That team no longer exists. Run `/teams` again.", ephemeral=True)
+            return
+        t["slots"] = _autofill_slots(p, list(_fix_team(t, p)))
+        save_player(str(self.user_id), p)
+        await self._redraw(interaction, p, "🤖 Auto-filled with your best cards.")
+
+    async def _playstyles(self, interaction: discord.Interaction):
+        p, t = self._load()
+        embed, view = _playstyle_open(self.user_id, p, self.team_name)
+        if view is None:
+            await interaction.response.send_message(embed, ephemeral=True)
+            return
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+
+    async def _on_formation(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        p, t = self._load()
+        if not t:
+            await interaction.followup.send("❌ That team no longer exists. Run `/teams` again.", ephemeral=True)
+            return
+        new_form = self.select.values[0]
+        t["slots"] = _fix_team(t, p)
+        if t.get("formation") != new_form:
+            _remap_team_formation(t, p, new_form)
+            save_player(str(self.user_id), p)
+        await self._redraw(interaction, p)
+
+async def _send_team_view(interaction, p: dict, team_name: str, note: str = ""):
+    """Send the team screen as a follow-up (works for slash and `b` prefix commands)."""
+    t = p["teams"][team_name]
+    t["slots"] = _fix_team(t, p)
+    _av = interaction.user.display_avatar.replace(format="png", size=128).url
+    view = TeamView(interaction.user.id, team_name, interaction.user.display_name, t["formation"], _av)
+    data, file = await _team_view_data(p, team_name, interaction.user.display_name, note, _av)
+    view.build(data, file is not None)
+    kw = {"view": view}
+    if file:
+        kw["file"] = file
+    view.message = await interaction.followup.send(**kw)
+
+# ─── Playstyle screen (/playstyle) ────────────────────────────────────────────
+_STAT_LABEL = (("second", "Second Ball"), ("pass", "Pass"), ("counter", "Counter"),
+               ("shoot", "Shooting"), ("drib", "Dribbling"))
+
+def _arrow(v: float) -> str:
+    return "⬆️" if v >= .15 else "↗️" if v >= .05 else "⬇️" if v <= -.15 else "↘️" if v <= -.05 else ""
+
+def _card_style(p: dict, cid: int):
+    ps = (p.get("playstyles") or {}).get(str(cid))
+    return ps if _valid_style(CARDS[cid]["position"], ps) else None
+
+def _playstyle_embed(p: dict, cid: int) -> "discord.Embed":
+    c, cur = CARDS[cid], _card_style(p, cid)
+    if cur:
+        d = PLAYSTYLES[cur]
+        lines = ["✅ **Playstyle set**", f"## {cur}", d["desc"], ""]
+        lines += [f"{lab} {_arrow(d['mods'][k])}" for k, lab in _STAT_LABEL if _arrow(d["mods"].get(k, 0))]
+        if d.get("note"):
+            lines += ["", d["note"]]
+    else:
+        lines = ["⚪ **No playstyle set**", "## None", "No specific Playstyle. Balanced all around"]
+    emb = discord.Embed(title=f"Playstyle for {c['name']}", description="\n".join(lines), color=C_BLUE)
+    if str(c.get("image") or "").startswith("http"):
+        emb.set_thumbnail(url=c["image"])
+    emb.set_footer(text=f"{c['position']} · Playstyles change match results only — never OVR")
+    return emb
+
+class PlaystyleView(discord.ui.View):
+    def __init__(self, user_id: int, team_name: str, cid: int, p: dict):
+        super().__init__(timeout=300)
+        self.user_id, self.team_name, self.cid = user_id, team_name, cid
+        self._build(p)
+
+    def _team_cids(self, p: dict) -> list:
+        out = []
+        for cid in ((p.get("teams") or {}).get(self.team_name) or {}).get("slots", {}).values():
+            if cid in CARDS and cid not in out:
+                out.append(cid)
+        return out
+
+    def _build(self, p: dict):
+        self.clear_items()
+        c, cur = CARDS[self.cid], _card_style(p, self.cid)
+        opts = [discord.SelectOption(label="None", value="None", default=cur is None,
+                                     description="No specific Playstyle. Balanced all around")]
+        for n in _styles_for(c["position"]):
+            opts.append(discord.SelectOption(label=n, value=n, default=(n == cur),
+                                             description=PLAYSTYLES[n]["desc"][:100]))
+        self.style_sel = discord.ui.Select(placeholder="Select Playstyle", options=opts, row=0)
+        self.style_sel.callback = self._on_style
+        popts = [discord.SelectOption(label=CARDS[x]["name"][:100], value=str(x), default=(x == self.cid),
+                                      description=f"{CARDS[x]['position']} · {_card_style(p, x) or 'None'}")
+                 for x in self._team_cids(p)]
+        self.player_sel = discord.ui.Select(placeholder="Change Player", options=popts, row=1)
+        self.player_sel.callback = self._on_player
+        self.add_item(self.style_sel); self.add_item(self.player_sel)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("This isn't your team — run `/playstyle` to open yours.", ephemeral=True)
+            return False
+        return True
+
+    async def _on_style(self, interaction: discord.Interaction):
+        uid = str(self.user_id); p = get_player(uid)
+        val = self.style_sel.values[0]
+        if self.cid not in p["cards"]:
+            await interaction.response.send_message("❌ You no longer own that card.", ephemeral=True); return
+        ps = p.setdefault("playstyles", {})
+        if val == "None":
+            ps.pop(str(self.cid), None)
+        elif _valid_style(CARDS[self.cid]["position"], val):
+            ps[str(self.cid)] = val
+        save_player(uid, p)
+        self._build(p)
+        await interaction.response.edit_message(embed=_playstyle_embed(p, self.cid), view=self)
+
+    async def _on_player(self, interaction: discord.Interaction):
+        p = get_player(str(self.user_id))
+        self.cid = int(self.player_sel.values[0])
+        self._build(p)
+        await interaction.response.edit_message(embed=_playstyle_embed(p, self.cid), view=self)
+
+def _playstyle_open(user_id: int, p: dict, team_name: str = "", card_id: int = 0):
+    """(embed, view) for the playstyle screen, or (error text, None)."""
+    if not p.get("teams"):
+        return "📭 You don't have a team yet. Use `/autoteam` first.", None
+    team_name = team_name if team_name in p["teams"] else max(p["teams"], key=lambda n: team_total_ovr(p["teams"][n], p))
+    t = p["teams"][team_name]; t["slots"] = _fix_team(t, p)
+    cids = [c for c in t["slots"].values() if c in CARDS]
+    if not cids:
+        return "📭 Your team is empty — use **Auto-Fill Team** first.", None
+    cid = card_id if card_id in cids else cids[0]
+    return _playstyle_embed(p, cid), PlaystyleView(user_id, team_name, cid, p)
+
+# ─── Playstyle FAQ (b teamstyle faq) ──────────────────────────────────────────
+import re as _re
+_FAQ_GROUPS = (("FW", "Forwards", "ST"), ("WG", "Wingers", "LW / RW / LM / RM"), ("MF", "Midfielders", "CM / CAM"),
+               ("FB", "Full-backs", "LB / RB / LM / RM"), ("CB", "Centre-backs", "CB"))
+_FAQ_ABBR = (("shoot", "Shooting"), ("pass", "Pass"), ("drib", "Dribbling"), ("counter", "Counter"), ("second", "Second Ball"))
+
+def _faq_signed(v: float) -> str:
+    return f"{v * 100 * PLAYSTYLE_POWER:+.0f}%".replace("-", "−")
+
+def _faq_note(note: str) -> str:
+    """Scale +/-N% strengths in a note by PLAYSTYLE_POWER (plain 'N% of the time' odds stay as they are)."""
+    out = _re.sub(r"([+-])(\d+)%", lambda m: f"{m.group(1)}{int(m.group(2)) * PLAYSTYLE_POWER:g}%", note) if note else ""
+    return _re.sub(r"-(?=\d)", "−", out)
+
+def _faq_embed(page: int) -> "discord.Embed":
+    if page == 0:
+        emb = discord.Embed(title="🎭 Playstyles — How they work", color=C_BLUE, description=(
+            "Every player can have **one playstyle**. The list you can pick from depends on his **position**.\n\n"
+            "• They change **match results only** — never OVR.\n"
+            f"• Strength right now: **×{PLAYSTYLE_POWER:g}** (the numbers in this guide already include it).\n"
+            "• Set one with `b playstyle` or the **Playstyles** button on `b teams`.\n\n"
+            "**What the stats mean**\n"
+            "**Shooting** — his chance to score when he shoots\n"
+            "**Pass** — how good the chances he creates are\n"
+            "**Dribbling** — beating defenders (his shots and the chances he sets up)\n"
+            "**Counter** — lowers the other team's goal chance; part of it counts for the whole team\n"
+            "**Second Ball** — who ends up with the ball\n\n"
+            "Use the menu below to see every playstyle's numbers."))
+        return emb
+    key, label, pos = _FAQ_GROUPS[page - 1]
+    lines = []
+    for n in STYLE_GROUPS[key]:
+        d = PLAYSTYLES[n]
+        stats = " · ".join(f"{lab} {_faq_signed(d['mods'][k])}" for k, lab in _FAQ_ABBR if d["mods"].get(k))
+        lines.append(f"**{n}**" + (f" — {stats}" if stats else ""))
+        if d.get("note"):
+            lines.append(f"*{_faq_note(d['note'])}*")
+    return discord.Embed(title=f"🎭 {label} ({pos})", description="\n".join(lines), color=C_BLUE)
+
+class FaqView(discord.ui.View):
+    def __init__(self, page: int = 0):
+        super().__init__(timeout=600)
+        opts = [discord.SelectOption(label="How playstyles work", value="0", default=(page == 0))]
+        opts += [discord.SelectOption(label=f"{lab} ({pos})", value=str(i + 1), default=(page == i + 1))
+                 for i, (_, lab, pos) in enumerate(_FAQ_GROUPS)]
+        sel = discord.ui.Select(placeholder="Pick a position group", options=opts)
+        sel.callback = self._on_pick
+        self.sel = sel
+        self.add_item(sel)
+
+    async def _on_pick(self, interaction: discord.Interaction):
+        page = int(self.sel.values[0])
+        await interaction.response.edit_message(embed=_faq_embed(page), view=FaqView(page))
+
+# ─── /playstyle  &  /teamstyle  (same screen; add "faq" for the guide) ────────
+async def _playstyle_entry(interaction: discord.Interaction, option: str):
+    option = (option or "").strip().lower()
+    if option in ("faq", "help", "info", "guide", "stats"):
+        await interaction.response.defer()
+        await interaction.followup.send(embed=_faq_embed(0), view=FaqView(0))
+        return
+    uid = str(interaction.user.id)
+    if uid not in load_data():
+        await interaction.response.send_message("Use `/start` first!", ephemeral=True)
+        return
+    p = get_player(uid)
+    embed, view = _playstyle_open(interaction.user.id, p, card_id=int(option) if option.isdigit() else 0)
+    if view is None:
+        await interaction.response.send_message(embed, ephemeral=True)
+        return
+    await interaction.response.defer()
+    await interaction.followup.send(embed=embed, view=view)
+
+@tree.command(name="playstyle", description="Give a player on your team a playstyle (type 'faq' for the guide)")
+@app_commands.describe(option="Card ID of a player on your team, or 'faq' for what each playstyle gives")
+async def slash_playstyle(interaction: discord.Interaction, option: str = ""):
+    await _playstyle_entry(interaction, option)
+
+@tree.command(name="teamstyle", description="Team playstyles — type 'faq' to see what each one gives")
+@app_commands.describe(option="Card ID of a player on your team, or 'faq' for what each playstyle gives")
+async def slash_teamstyle(interaction: discord.Interaction, option: str = ""):
+    await _playstyle_entry(interaction, option)
+
+# ─── /teams ───────────────────────────────────────────────────────────────────
+@tree.command(name="teams", description="View your team on a pitch — change formation & auto-fill")
+@app_commands.describe(team_name="Team to view (default: your strongest team)")
+async def slash_teams(interaction: discord.Interaction, team_name: str = ""):
+    uid = str(interaction.user.id)
+    if uid not in load_data():
+        await interaction.response.send_message("Use `/start` first!", ephemeral=True)
+        return
+    p = get_player(uid)
+    if not p["teams"]:
+        await interaction.response.send_message(
+            "📭 No team yet. Use `/autoteam` to build one from your best cards.", ephemeral=True)
+        return
+    names = list(p["teams"])
+    if team_name:
+        q = team_name.strip().lower()
+        chosen = next((n for n in names if n.lower() == q), None) or \
+                 next((n for n in names if n.lower().startswith(q)), None)
+        if not chosen:
+            await interaction.response.send_message(
+                f"❌ Team `{team_name}` not found. Your teams: {', '.join(f'`{n}`' for n in names)}",
+                ephemeral=True)
+            return
+    else:
+        chosen = max(names, key=lambda n: team_total_ovr(p["teams"][n], p))
+    await interaction.response.defer()
+    await _send_team_view(interaction, p, chosen)
+
+@slash_teams.autocomplete("team_name")
+async def _teams_autocomplete(interaction: discord.Interaction, current: str):
+    data = load_data()
+    teams = (data.get(str(interaction.user.id)) or {}).get("teams", {})
+    cur = current.lower()
+    return [app_commands.Choice(name=n[:100], value=n[:100]) for n in teams if cur in n.lower()][:25]
+
+# ─── /teamview — classic text list of a team ─────────────────────────────────
+def _team_slot_sids(p: dict, team: dict) -> dict:
+    """{slot key: Collection ID} of the copy each slot plays (best stars, then lowest ID; a card used in
+    two slots gets two different copies)."""
+    used, out = set(), {}
+    for key, cid in (team.get("slots") or {}).items():
+        if not cid:
+            continue
+        mine = [sid for sid, c in (p.get("copies") or {}).items() if c == cid and sid not in used]
+        if mine:
+            sid = max(mine, key=lambda x: (get_copy_level(p, x), -_serial_num(x)))
+            used.add(sid); out[key] = sid
+    return out
+
+@tree.command(name="teamview", description="Show a team as a list: formation, positions, slots, card IDs and Team ID")
+@app_commands.describe(team_name="Team to show (default: your strongest team)")
+async def slash_teamview(interaction: discord.Interaction, team_name: str = ""):
+    uid = str(interaction.user.id)
+    if uid not in load_data():
+        await interaction.response.send_message("Use `/start` first!", ephemeral=True); return
+    p = get_player(uid)
+    if not p["teams"]:
+        await interaction.response.send_message("📭 No team yet. Use `/autoteam` to build one.", ephemeral=True); return
+    names = list(p["teams"])
+    if team_name:
+        q = team_name.strip().lower()
+        chosen = next((n for n in names if n.lower() == q), None) or next((n for n in names if n.lower().startswith(q)), None)
+        if not chosen:
+            await interaction.response.send_message(
+                f"❌ Team `{team_name}` not found. Your teams: {', '.join(f'`{n}`' for n in names)}", ephemeral=True); return
+    else:
+        chosen = max(names, key=lambda n: team_total_ovr(p["teams"][n], p))
+    t = p["teams"][chosen]
+    t["slots"] = _fix_team(t, p)
+    form = t.get("formation", DEFAULT_FORMATION)
+    lines = [f"**Team:** `{chosen}`", "",
+             f"**Team Formation:** `{form}`",
+             f"**Team Positions:** `{' • '.join(FORMATIONS[form]['positions'])}`", "",
+             "**Cards in this team:**"]
+    sids = _team_slot_sids(p, t)
+    for i, (key, cid) in enumerate(t["slots"].items(), 1):
+        pos = key.rstrip("0123456789")
+        if cid and cid in CARDS:
+            c = CARDS[cid]
+            lines.append(f"**SLOT {i} AS** `{pos}` • `{c['name']}` • `{' | '.join(card_positions(c))}` • "
+                         f"`RANK {slot_card_ovr(p, cid, key)}` • `ID {sids.get(key, '?')}` {STAR_MAP.get(c.get('stars'), '')}")
+        else:
+            lines.append(f"**SLOT {i} AS** `{pos}` • *empty*")
+    lines += ["", f"**Team ID:** {t.get('team_id', '—')}"]
+    await interaction.response.send_message(embed=discord.Embed(description="\n".join(lines)[:4000], color=C_BLUE))
+
+@slash_teamview.autocomplete("team_name")
+async def _teamview_autocomplete(interaction: discord.Interaction, current: str):
+    teams = (load_data().get(str(interaction.user.id)) or {}).get("teams", {})
+    return [app_commands.Choice(name=n[:100], value=n[:100]) for n in teams if current.lower() in n.lower()][:25]
+
+# ─── /arenateam ───────────────────────────────────────────────────────────────
+# ─── /arenaprofile ────────────────────────────────────────────────────────────
+@tree.command(name="arenaprofile", description="View your Arena profile (rank, ELO, record) — or another player's")
+@app_commands.describe(user="Player to look up (default: you)")
+async def slash_arenaprofile(interaction: discord.Interaction, user: MemberOrUser = None):
+    user = user or interaction.user
+    uid  = str(user.id)
+    data = load_data()
+    p    = data.get(uid)
+    if not isinstance(p, dict):
+        await interaction.response.send_message(f"❌ **{user.name}** hasn't started yet.", ephemeral=True)
+        return
+    elo = int(p.get("arena_rp", ARENA_START_ELO))
+    w, d, l = int(p.get("arena_wins", 0)), int(p.get("arena_draws", 0)), int(p.get("arena_losses", 0))
+    n    = w + d + l
+    rank = get_rank_info(elo)
+    wr   = round(w / n * 100) if n else 0
+    if n:                                           # position among everyone who has played Arena
+        pos = 1 + sum(1 for ouid, o in data.items()
+                      if isinstance(o, dict) and ouid != uid and not _is_banned(ouid)
+                      and (int(o.get("arena_wins", 0)) + int(o.get("arena_draws", 0)) + int(o.get("arena_losses", 0))) > 0
+                      and int(o.get("arena_rp", ARENA_START_ELO)) > elo)
+        pos_txt = f"#{pos}"
+    else:
+        pos_txt = "--"
+    e = discord.Embed(title=f"{rank['emoji']} Arena Profile - @{user.name}",
+                      description="Your competitive performance in the Arena" if user == interaction.user
+                                  else f"{user.name}'s competitive performance in the Arena",
+                      color=0x2563eb)
+    e.add_field(name=f"{rank['emoji']} {rank['name'].upper()}",
+                value=(f"**{elo} ELO** • {pos_txt}\n"
+                       f"{n} matches • {w}W  {d}D  {l}L\n"
+                       f"{wr}% win rate\n"
+                       f"Highest ELO: {max(int(p.get('arena_peak', elo)), elo)}"),
+                inline=False)
+    try:
+        e.set_thumbnail(url=user.display_avatar.url)
+    except Exception:
+        pass
+    await interaction.response.send_message(embed=e)
+
+@tree.command(name="arenateam", description="Choose which team you use in Arena (leave blank to see it)")
+@app_commands.describe(team_name="Team to use in Arena, or 'auto' to always use your strongest")
+async def slash_arenateam(interaction: discord.Interaction, team_name: str = ""):
+    uid = str(interaction.user.id)
+    if uid not in load_data():
+        await interaction.response.send_message("Use `/start` first!", ephemeral=True)
+        return
+    p = get_player(uid)
+    if not p["teams"]:
+        await interaction.response.send_message(
+            "📭 No teams yet. Use `/autoteam` or `/createteam <name>`.", ephemeral=True)
+        return
+    names = list(p["teams"])
+
+    def _line(n):
+        t = p["teams"][n]
+        t["slots"] = _fix_team(t)
+        filled = sum(1 for c in t["slots"].values() if c)
+        return f"**{n}** · {t.get('formation', '?')} · OVR **{team_total_ovr(t, p)}** · {filled}/{len(t['slots'])} filled"
+
+    saved = p.get("arena_team")
+    if not team_name:
+        if saved in p["teams"]:
+            cur = f"🏟️ Your Arena team: {_line(saved)}"
+        else:
+            best = max(names, key=lambda n: team_total_ovr(p["teams"][n], p))
+            cur = f"🏟️ Arena team: **auto** (strongest) → {_line(best)}"
+        await interaction.response.send_message(
+            cur + "\nChange it with `/arenateam <team name>` · `/arenateam auto` to go back to automatic.",
+            ephemeral=True)
+        return
+
+    q = team_name.strip().lower()
+    if q == "auto":
+        p.pop("arena_team", None)
+        save_player(uid, p)
+        await interaction.response.send_message("✅ Arena team set to **auto** — your strongest team is used.")
+        return
+    chosen = next((n for n in names if n.lower() == q), None) or \
+             next((n for n in names if n.lower().startswith(q)), None)
+    if not chosen:
+        await interaction.response.send_message(
+            f"❌ Team `{team_name}` not found. Your teams: {', '.join(f'`{n}`' for n in names)}",
+            ephemeral=True)
+        return
+    p["arena_team"] = chosen
+    save_player(uid, p)
+    warn = ""
+    t = p["teams"][chosen]
+    if any(not c for c in _fix_team(t).values()):
+        warn = "\n⚠️ This team has empty slots — fill them with `/setslot` for a stronger lineup."
+    await interaction.response.send_message(f"✅ Arena team set!\n🏟️ {_line(chosen)}{warn}")
+
+@slash_arenateam.autocomplete("team_name")
+async def _arenateam_autocomplete(interaction: discord.Interaction, current: str):
+    teams = (load_data().get(str(interaction.user.id)) or {}).get("teams", {})
+    cur = current.lower()
+    opts = ["auto"] + list(teams)
+    return [app_commands.Choice(name=n[:100], value=n[:100]) for n in opts if cur in n.lower()][:25]
+
+# ─── /renameteam ──────────────────────────────────────────────────────────────
+@tree.command(name="renameteam", description="Change the name of your Arena team")
+@app_commands.describe(new_name="New team name (max 32 characters)")
+async def slash_renameteam(interaction: discord.Interaction, new_name: str):
+    uid = str(interaction.user.id)
+    if uid not in load_data():
+        await interaction.response.send_message("Use `/start` first!", ephemeral=True)
+        return
+    p = get_player(uid)
+    if not p["teams"]:
+        await interaction.response.send_message(
+            "📭 No teams yet. Use `/autoteam` or `/createteam <name>` first.", ephemeral=True)
+        return
+    new_name = " ".join(new_name.split())[:32]
+    if not new_name:
+        await interaction.response.send_message("❌ Give your team a name.", ephemeral=True)
+        return
+    if new_name.lower() == "auto":
+        await interaction.response.send_message("❌ `auto` is reserved for `/arenateam` — pick another name.", ephemeral=True)
+        return
+
+    # the team that fights in Arena: your saved choice, else the strongest
+    old = p.get("arena_team")
+    if old not in p["teams"]:
+        old = max(p["teams"], key=lambda n: team_total_ovr(p["teams"][n], p))
+    if new_name == old:
+        await interaction.response.send_message(f"ℹ️ Your team is already called **{old}**.", ephemeral=True)
+        return
+    if any(n.lower() == new_name.lower() for n in p["teams"] if n != old):
+        await interaction.response.send_message(f"❌ You already have a team called **{new_name}**.", ephemeral=True)
+        return
+
+    # rename in place (keeps the team's position in the dict)
+    p["teams"] = {(new_name if n == old else n): t for n, t in p["teams"].items()}
+    if p.get("arena_team") == old:
+        p["arena_team"] = new_name
+    save_player(uid, p)
+    await interaction.response.send_message(f"✅ Team renamed: **{old}** → **{new_name}**")
+
+# ─── /formation ───────────────────────────────────────────────────────────────
+def _remap_team_formation(team: dict, p: dict, new_form: str):
+    """Switch a team to a new formation and re-seat its cards: same slot keeps its
+    card, then best position match, then the strongest card left over."""
+    keys = _slot_keys(FORMATIONS[new_form]["positions"])
+    team["slots"] = _reseat(team.get("slots"), keys, lambda c: get_card_ovr(p, c))
+    team["formation"] = new_form
+
+@tree.command(name="formation", description="Change the formation of your strongest team")
+@app_commands.describe(formation="New formation")
+@app_commands.choices(formation=[app_commands.Choice(name=k, value=k) for k in FORMATIONS])
+async def slash_formation(interaction: discord.Interaction, formation: str):
+    uid = str(interaction.user.id)
+    if uid not in load_data():
+        await interaction.response.send_message("Use `/start` first!", ephemeral=True)
+        return
+    p = get_player(uid)
+    if not p["teams"]:
+        await interaction.response.send_message(
+            "📭 No teams yet. Use `/autoteam` or `/createteam <name>`.", ephemeral=True)
+        return
+    if formation not in FORMATIONS:
+        for k in FORMATIONS:
+            if k.lower() == formation.lower() or k.lower().startswith(formation.lower()):
+                formation = k
+                break
+        else:
+            await interaction.response.send_message(
+                f"❌ Unknown formation. Options: {', '.join(f'`{k}`' for k in FORMATIONS)}", ephemeral=True)
+            return
+    for _t in p["teams"].values():
+        _t["slots"] = _fix_team(_t)
+    name = max(p["teams"], key=lambda n: team_total_ovr(p["teams"][n], p))
+    t = p["teams"][name]
+    before = t.get("formation", DEFAULT_FORMATION)
+    if before == formation:
+        await interaction.response.send_message(
+            f"ℹ️ **{name}** (your strongest team) already uses `{formation}`.", ephemeral=True)
+        return
+    await interaction.response.defer()
+    _remap_team_formation(t, p, formation)
+    save_player(uid, p)
+
+    f = FORMATIONS[formation]
+    msg = (f"✅ **{name}** (your strongest team): `{before}` → `{formation}`\n"
+           f"⚔️ Attack ×{f['atk_bonus']:.2f}  ·  🛡️ Defense ×{f['def_bonus']:.2f}  ·  OVR **{team_total_ovr(t, p)}**")
+    try:
+        png = await render_team_image(t, interaction.user.display_name, f"{formation}",
+                                      lambda cid: get_card_ovr(p, cid),
+                                      interaction.user.display_avatar.replace(format="png", size=128).url,
+                                      team_total_ovr(t, p))
+        embed = discord.Embed(description=msg, color=C_BLUE)
+        embed.set_image(url="attachment://team.png")
+        await interaction.followup.send(embed=embed, file=discord.File(io.BytesIO(png), filename="team.png"))
+    except Exception as e:
+        print(f"[formation] pitch image failed: {type(e).__name__}: {e}")
+        await interaction.followup.send(msg)
+
+# ─── /createteam ──────────────────────────────────────────────────────────────
+@tree.command(name="createteam", description="Create your team (one team per player)")
+@app_commands.describe(team_name="Team name", formation="Formation (default Neutral 2)")
+@app_commands.choices(formation=[app_commands.Choice(name=k, value=k) for k in FORMATIONS])
+async def slash_createteam(interaction: discord.Interaction, team_name: str, formation: str = DEFAULT_FORMATION):
+    uid = str(interaction.user.id)
+    if uid not in load_data():
+        await interaction.response.send_message("Use `/start` first!", ephemeral=True)
+        return
+    p = get_player(uid)
+    if p["teams"]:
+        have = next(iter(p["teams"]))
+        await interaction.response.send_message(
+            f"❌ You already have a team (**{have}**) — one team is enough.\n"
+            f"Edit it with `/setslot`, change its formation with `/formation`, or rebuild it with `/autoteam`.",
+            ephemeral=True)
+        return
+    if formation not in FORMATIONS:
+        await interaction.response.send_message("❌ Unknown formation.", ephemeral=True)
+        return
+    t = {"formation": formation, "slots": {}, "team_id": str(uuid.uuid4())}
+    t["slots"] = _fix_team(t)
+    p["teams"][team_name] = t
+    save_player(uid, p)
+    await interaction.response.send_message(
+        f"✅ Team **{team_name}** (`{formation}`) created. Fill it with `/setslot` or use `/autoteam`.")
+
+# ─── /setslot ─────────────────────────────────────────────────────────────────
+@tree.command(name="setslot", description="Put a card from your collection into a team slot (1-5)")
+@app_commands.describe(slot="Slot number (1-5), as shown in /teamview", card_id="Collection ID of the card (0 to clear)",
+                       team_name="Only needed if you have more than one team")
+async def slash_setslot(interaction: discord.Interaction, slot: app_commands.Range[int, 1, 5], card_id: int, team_name: str = ""):
+    uid = str(interaction.user.id)
+    p = get_player(uid)
+    if not p["teams"]:
+        await interaction.response.send_message(
+            "📭 You don't have a team yet. Use `/autoteam` or `/createteam <name>`.", ephemeral=True)
+        return
+    if not team_name:          # one team is enough: default to your (strongest) team
+        team_name = max(p["teams"], key=lambda n: team_total_ovr(p["teams"][n], p))
+    t = p["teams"].get(team_name)
+    if not t:
+        await interaction.response.send_message(f"❌ Team `{team_name}` not found. See `/teams`.", ephemeral=True)
+        return
+    t["slots"] = _fix_team(t)
+    keys = list(t["slots"])
+    if slot > len(keys):
+        await interaction.response.send_message(f"❌ This team only has slots 1-{len(keys)}.", ephemeral=True)
+        return
+    key = keys[slot - 1]
+    if card_id == 0:
+        t["slots"][key] = None
+    else:
+        sid = _fmt_serial(card_id)
+        cid = (p.get("copies") or {}).get(sid)            # Collection ID only (not the catalog ID)
+        if cid not in CARDS:
+            await interaction.response.send_message(
+                f"❌ You don't have a card with Collection ID `{card_id}`. Check `/collection`.", ephemeral=True)
+            return
+        # a copy can only sit in one slot of this team
+        if any(_team_slot_sids(p, t).get(k) == sid for k in keys if k != key):
+            await interaction.response.send_message("❌ That card is already in another slot of this team.", ephemeral=True)
+            return
+        t["slots"][key] = cid
+    save_player(uid, p)
+    c = CARDS.get(t["slots"][key]) if t["slots"][key] else None
+    await interaction.response.send_message(
+        f"✅ Slot **{slot}** (`{key.rstrip('0123456789')}`) " + (f"→ **{c['name']}**" if c else "cleared") +
+        f". **{team_name}** OVR: **{team_total_ovr(t, p)}**")
+
+# ─── /deleteteam ──────────────────────────────────────────────────────────────
+@tree.command(name="deleteteam", description="Delete one of your teams")
+@app_commands.describe(team_name="Team name")
+async def slash_deleteteam(interaction: discord.Interaction, team_name: str):
+    uid = str(interaction.user.id)
+    p = get_player(uid)
+    if team_name not in p["teams"]:
+        await interaction.response.send_message(f"❌ Team `{team_name}` not found.", ephemeral=True)
+        return
+    del p["teams"][team_name]
+    save_player(uid, p)
+    await interaction.response.send_message(f"🗑️ Team **{team_name}** deleted.", ephemeral=True)
+
+
+# ─── /wipeteams  (OWNER ONLY) ────────────────────────────────────────────────
+@tree.command(name="wipeteams", description="[OWNER] Delete the teams of ALL players")
+@app_commands.describe(confirm="Set True to really delete every player's team data")
+async def slash_wipeteams(interaction: discord.Interaction, confirm: bool = False):
+    if interaction.user.id not in OWNER_IDS:
+        await interaction.response.send_message("❌ Owner only command!", ephemeral=True)
+        return
+    if not confirm:
+        await interaction.response.send_message(
+            "⚠️ This deletes **every player's team** (cards stay safe). "
+            "Run `/wipeteams confirm:True` to go ahead.", ephemeral=True)
+        return
+    data = load_data()
+    if not data:
+        await interaction.response.send_message("❌ No player data found.", ephemeral=True)
+        return
+    import shutil, time
+    backup = f"{DATA_FILE}.bak-{int(time.time())}"
+    try:
+        shutil.copyfile(DATA_FILE, backup)
+    except Exception as e:
+        await interaction.response.send_message(f"❌ Couldn't make a backup ({type(e).__name__}) — nothing was deleted.", ephemeral=True)
+        return
+    players = teams = 0
+    for pl in data.values():
+        if not isinstance(pl, dict):
+            continue
+        n = len(pl.get("teams") or {})
+        if n or pl.get("arena_team"):
+            players += 1
+        teams += n
+        pl["teams"] = {}
+        pl.pop("arena_team", None)
+    save_data(data)
+    await interaction.response.send_message(
+        f"🗑️ Deleted **{teams}** team(s) from **{players}** player(s). Cards, coins and ranks are untouched.\n"
+        f"Backup saved as `{os.path.basename(backup)}`. Players rebuild with `/autoteam`.")
+
+# ─── /cooldowns  (prefix: b cd) ──────────────────────────────────────────────
+def _fmt_clock(seconds: float) -> str:
+    """19:20:56  or  2 days, 17:30:59"""
+    seconds = max(0, int(seconds))
+    d, rem = divmod(seconds, 86400)
+    h, rem = divmod(rem, 3600)
+    m, sec = divmod(rem, 60)
+    clock = f"{h:02}:{m:02}:{sec:02}"
+    if d:
+        return f"{d} day{'s' if d != 1 else ''}, {clock}"
+    return clock
+
+@tree.command(name="cooldowns", description="Check your daily / weekly / monthly claim cooldowns")
+async def slash_cooldowns(interaction: discord.Interaction):
+    import time, datetime
+    uid = str(interaction.user.id)
+    if uid not in load_data():
+        await interaction.response.send_message("Use `/start` first!", ephemeral=True)
+        return
+    p   = get_player(uid)
+    now = time.time()
+
+    d_start, d_end = _freebie_period("daily", now)
+    w_start, w_end = _freebie_period("weekly", now)
+    # (icon, label, seconds left)  — claim is hourly, daily/weekly reset at a fixed UTC time
+    rows = [
+        ("⏱️", "Hourly",     3600 - (now - p.get("last_claim", 0))),
+        ("📆", "Daily",       86400 - (now - p.get("last_daily", 0))),
+        ("🎴", "Daily Card",  (d_end - now) if p.get("last_dailycard", 0) >= d_start else 0),
+        ("🗓️", "Weekly",      (w_end - now) if p.get("last_weekly", 0) >= w_start else 0),
+        ("👑", "Monthly",     MONTHLY_RESET - (now - p.get("last_monthly", 0))),
+    ]
+
+    embed = discord.Embed(
+        title=f"{interaction.user.display_name}'s Cooldowns",
+        color=C_BLUE,
+        timestamp=datetime.datetime.now(datetime.timezone.utc)
+    )
+    for icon, label, left in rows:
+        value = "`✅ Ready`" if left <= 0 else f"`⏳ {_fmt_clock(left)}`"
+        embed.add_field(name=f"{icon} {label}", value=value, inline=False)
+    await interaction.response.send_message(embed=embed)
+
+# ─── /multi-sell ──────────────────────────────────────────────────────────────
+# Sell every copy whose OVR is inside [min_rank, max_rank] straight to the bot.
+# Paid at MULTISELL_RATE x the card's OVR value (OVR_VALUES) so selling can never
+# out-earn pulling.  Never sells: the copy your teams play (T) or any copy with stars.
+MULTISELL_RATE = 0.5
+
+def _team_best_copies(p: dict) -> set:
+    """Serials of the copies your teams actually play (best copy of each card used in a team)."""
+    used = set()
+    for t in (p.get("teams") or {}).values():
+        if isinstance(t, dict):
+            used.update(c for c in (t.get("slots") or {}).values() if c)
+    best = {}
+    for sid, cid in (p.get("copies") or {}).items():
+        if cid in used:
+            cur = best.get(cid)
+            if cur is None or get_copy_level(p, sid) > get_copy_level(p, cur):
+                best[cid] = sid
+    return set(best.values())
+
+def _ms_candidates(p: dict, lo: int, hi: int):
+    """-> (sellable [(sid, cid, price)], skipped_in_team, skipped_starred)."""
+    keep = _team_best_copies(p)
+    sell, in_team, starred = [], 0, 0
+    for sid, cid in (p.get("copies") or {}).items():
+        if cid not in CARDS or not (lo <= get_copy_ovr(p, sid, cid) <= hi):
+            continue
+        if sid in keep:
+            in_team += 1
+        elif get_copy_level(p, sid) > 1:
+            starred += 1
+        else:
+            sell.append((sid, cid, int(market_price(CARDS[cid]) * MULTISELL_RATE)))
+    sell.sort(key=lambda r: _serial_num(r[0]))
+    return sell, in_team, starred
+
+def _session_expired_embed():
+    e = discord.Embed(title="Session Expired ⌛",
+                      description="This session has expired. Please run the command again to continue.",
+                      color=C_GRAY)
+    e.set_footer(text="Expired due to inactivity.")
+    return e
+
+class MultiSellView(discord.ui.View):
+    def __init__(self, user_id: int, lo: int, hi: int, sids: list):
+        super().__init__(timeout=60)
+        self.user_id, self.lo, self.hi, self.sids = user_id, lo, hi, set(sids)
+        self.message = None
+        self.done = False
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("This isn't your sale.", ephemeral=True)
+            return False
+        return True
+
+    async def on_timeout(self):
+        if self.done or self.message is None:
+            return
+        try:
+            await self.message.edit(embed=_session_expired_embed(), view=None)
+        except Exception:
+            pass
+
+    @discord.ui.button(label="Confirm sale", style=discord.ButtonStyle.success)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        uid = str(interaction.user.id)
+        p, _ = get_player_copies(uid)                       # fresh state; no awaits until saved
+        sell, _, _ = _ms_candidates(p, self.lo, self.hi)
+        if {s for s, _, _ in sell} != self.sids:
+            self.done = True; self.stop()
+            await interaction.response.edit_message(
+                embed=discord.Embed(title="Collection changed",
+                                    description="Your cards changed since the preview. Run the command again.",
+                                    color=C_RED), view=None)
+            return
+        total = 0
+        for sid, cid, price in sell:
+            p["copies"].pop(sid, None)
+            (p.get("copy_levels") or {}).pop(sid, None)
+            if cid in p["cards"]:
+                p["cards"].remove(cid)
+            total += price
+        p["coins"] = p.get("coins", 0) + total
+        save_player(uid, p)
+        self.done = True; self.stop()
+        e = discord.Embed(title="Cards sold",
+                          description=f"Sold **{len(sell)}** cards (rank {self.lo}-{self.hi}) for {COIN} **{total:,}**.\n"
+                                      f"New balance: {COIN} `{p['coins']:,}`",
+                          color=C_GREEN)
+        await interaction.response.edit_message(embed=e, view=None)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.done = True; self.stop()
+        await interaction.response.edit_message(
+            embed=discord.Embed(title="Sale cancelled", description="No cards were sold.", color=C_GRAY), view=None)
+
+@tree.command(name="multi-sell", description="Sell all your cards between two ranks (OVR) to the bot")
+@app_commands.describe(min_rank="Lowest card rank (OVR) to sell", max_rank="Highest card rank (OVR) to sell")
+async def slash_multisell(interaction: discord.Interaction, min_rank: int, max_rank: int):
+    uid = str(interaction.user.id)
+    if uid not in load_data():
+        await interaction.response.send_message("Use `/start` first!", ephemeral=True)
+        return
+    if min_rank > max_rank:
+        await interaction.response.send_message("❌ `min_rank` can't be higher than `max_rank`.", ephemeral=True)
+        return
+    p, _ = get_player_copies(uid)
+    sell, in_team, starred = _ms_candidates(p, min_rank, max_rank)
+    if not sell:
+        extra = ""
+        if in_team or starred:
+            extra = f"\nSkipped: **{in_team}** in your teams, **{starred}** with stars."
+        await interaction.response.send_message(f"No sellable cards between rank **{min_rank}** and **{max_rank}**.{extra}", ephemeral=True)
+        return
+    by_o = {}
+    for _, cid, price in sell:
+        o = CARDS[cid]["ovr"]
+        n, tot = by_o.get(o, (0, 0))
+        by_o[o] = (n + 1, tot + price)
+    lines = [f"**{n}** × OVR {o} — {COIN} `{t:,}`" for o, (n, t) in sorted(by_o.items(), reverse=True)[:25]]
+    total = sum(pr for _, _, pr in sell)
+    e = discord.Embed(title="Multi-sell",
+                      description=f"Cards ranked **{min_rank}-{max_rank}**\n\n" + "\n".join(lines) +
+                                  f"\n\n**{len(sell)}** cards for {COIN} **{total:,}**",
+                      color=C_ORANGE)
+    notes = [f"Paid at {int(MULTISELL_RATE * 100)}% of market price."]
+    if in_team or starred:
+        notes.append(f"Skipped {in_team} in teams and {starred} with stars.")
+    e.set_footer(text=" ".join(notes) + " Confirm within 60s.")
+    view = MultiSellView(interaction.user.id, min_rank, max_rank, [s for s, _, _ in sell])
+    await interaction.response.send_message(embed=e, view=view)
+    try:
+        view.message = await interaction.original_response()
+    except Exception:
+        pass
+
+# ─── /teamadd · /teamremove ───────────────────────────────────────────────────
+def _team_pick(p: dict, team_name: str):
+    if not p.get("teams"):
+        return None, "", "📭 You don't have a team yet. Use `/autoteam` or `/createteam <name>`."
+    if not team_name:
+        team_name = max(p["teams"], key=lambda n: team_total_ovr(p["teams"][n], p))
+    t = p["teams"].get(team_name)
+    if not t:
+        return None, "", f"❌ Team `{team_name}` not found. See `/teams`."
+    t["slots"] = _fix_team(t)
+    return t, team_name, None
+
+def _team_slot_embed(text: str, team_name: str, t: dict, p: dict, card: dict):
+    e = discord.Embed(title=f"Team: {team_name}", description=text, color=C_BLUE)
+    if card and has_card_image(card):
+        e.set_thumbnail(url=card["image"])
+    e.set_footer(text=f"Team OVR: {team_total_ovr(t, p)}")
+    return e
+
+@tree.command(name="teamadd", description="Add a card to a team slot")
+@app_commands.describe(slot="Slot, e.g. ST, CB, CB2", card_id="Card ID", team_name="Only needed if you have more than one team")
+async def slash_teamadd(interaction: discord.Interaction, slot: str, card_id: int, team_name: str = ""):
+    uid = str(interaction.user.id)
+    p, _ = get_player_copies(uid)
+    t, team_name, err = _team_pick(p, team_name)
+    if err:
+        await interaction.response.send_message(err, ephemeral=True); return
+    hit = _resolve_copy(p, str(card_id))                 # Collection ID or catalog ID
+    if hit:
+        card_id = hit[1]
+    if card_id not in CARDS or card_id not in p["cards"]:
+        await interaction.response.send_message(f"❌ You don't own card `{card_id}`.", ephemeral=True); return
+    slot = slot.upper()
+    if slot not in t["slots"]:
+        matches = [k for k in t["slots"] if _slot_pos(k) == slot]
+        if not matches:
+            await interaction.response.send_message(f"❌ Slots: {', '.join(f'`{k}`' for k in t['slots'])}", ephemeral=True); return
+        slot = next((k for k in matches if not t["slots"][k]), matches[0])
+    used = sum(1 for k, v in t["slots"].items() if v == card_id and k != slot)
+    if used >= p["cards"].count(card_id):
+        await interaction.response.send_message("❌ You've no spare copy of that card for this team.", ephemeral=True); return
+    t["slots"][slot] = card_id
+    save_player(uid, p)
+    card = CARDS[card_id]
+    num = list(t["slots"]).index(slot) + 1
+    e = _team_slot_embed(f"✅ Added Card `{card['name']}` to `{team_name}` in slot `{num}` as `{_slot_pos(slot)}`.",
+                         team_name, t, p, card)
+    await interaction.response.send_message(embed=e)
+
+@tree.command(name="teamremove", description="Remove a card from a team slot")
+@app_commands.describe(slot="Slot, e.g. ST, CB, CB2", team_name="Only needed if you have more than one team")
+async def slash_teamremove(interaction: discord.Interaction, slot: str, team_name: str = ""):
+    uid = str(interaction.user.id)
+    p, _ = get_player_copies(uid)
+    t, team_name, err = _team_pick(p, team_name)
+    if err:
+        await interaction.response.send_message(err, ephemeral=True); return
+    slot = slot.upper()
+    if slot not in t["slots"]:
+        matches = [k for k in t["slots"] if _slot_pos(k) == slot]
+        if not matches:
+            await interaction.response.send_message(f"❌ Slots: {', '.join(f'`{k}`' for k in t['slots'])}", ephemeral=True); return
+        slot = next((k for k in matches if t["slots"][k]), matches[0])
+    cid = t["slots"].get(slot)
+    if not cid or cid not in CARDS:
+        await interaction.response.send_message(f"❌ Slot `{slot}` is already empty.", ephemeral=True); return
+    t["slots"][slot] = None
+    save_player(uid, p)
+    card = CARDS[cid]
+    num = list(t["slots"]).index(slot) + 1
+    e = _team_slot_embed(f"✅ Removed Card `{card['name']}` from `{team_name}` from slot `{num}`.",
+                         team_name, t, p, card)
+    await interaction.response.send_message(embed=e)
+
+# ─── /ban · /unban · /banlist  (OWNER ONLY) ──────────────────────────────────
+# Banned players can't use any slash or "b ..." command.  Stored in banned_users.json
+# (separate from player data, so it survives wipes and works for players with no save yet).
+BANS_FILE = "banned_users.json"
+
+def _load_bans() -> dict:
+    try:
+        with open(BANS_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+            return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+_BANS: dict = _load_bans()          # str(user_id) -> {"reason", "by", "at"}
+
+def _is_banned(user_id) -> bool:
+    return str(user_id) in _BANS and user_id not in OWNER_IDS
+
+def _ban_text(user_id) -> str:
+    b = _BANS.get(str(user_id), {})
+    reason = b.get("reason") or "No reason given"
+    return f"🚫 You are banned from Blue Lock TCG.\n**Reason:** {reason}"
+
+async def _ban_gate(interaction: discord.Interaction) -> bool:
+    """Runs before every slash command."""
+    if not _is_banned(interaction.user.id):
+        return True
+    try:
+        await interaction.response.send_message(_ban_text(interaction.user.id), ephemeral=True)
+    except Exception:
+        pass
+    return False
+
+tree.interaction_check = _ban_gate
+
+@tree.error
+async def _tree_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    if isinstance(error, app_commands.CheckFailure):
+        return                                  # banned users were already told by _ban_gate
+    import traceback
+    traceback.print_exception(type(error), error, error.__traceback__)
+
+@tree.command(name="ban", description="[OWNER] Ban a player from using the bot")
+@app_commands.describe(user="Player to ban", reason="Why (shown to the player)")
+async def slash_ban(interaction: discord.Interaction, user: discord.User, reason: str = ""):
+    if interaction.user.id not in OWNER_IDS:
+        await interaction.response.send_message("❌ Owner only command!", ephemeral=True)
+        return
+    if user.id in OWNER_IDS or user.bot:
+        await interaction.response.send_message("❌ You can't ban an owner or a bot.", ephemeral=True)
+        return
+    if str(user.id) in _BANS:
+        await interaction.response.send_message(f"⚠️ **{user}** is already banned.", ephemeral=True)
+        return
+    import time as _t
+    _BANS[str(user.id)] = {"reason": reason.strip(), "by": interaction.user.id, "at": int(_t.time())}
+    _atomic_dump(BANS_FILE, _BANS)
+    e = discord.Embed(title="🔨 Player banned", color=C_RED,
+                      description=f"{user.mention} (`{user.id}`) can no longer use the bot.")
+    e.add_field(name="Reason", value=reason.strip() or "No reason given", inline=False)
+    await interaction.response.send_message(embed=e)
+
+@tree.command(name="unban", description="[OWNER] Let a banned player use the bot again")
+@app_commands.describe(user="Player to unban")
+async def slash_unban(interaction: discord.Interaction, user: discord.User):
+    if interaction.user.id not in OWNER_IDS:
+        await interaction.response.send_message("❌ Owner only command!", ephemeral=True)
+        return
+    if _BANS.pop(str(user.id), None) is None:
+        await interaction.response.send_message(f"⚠️ **{user}** isn't banned.", ephemeral=True)
+        return
+    _atomic_dump(BANS_FILE, _BANS)
+    await interaction.response.send_message(embed=discord.Embed(
+        title="✅ Player unbanned", color=C_GREEN,
+        description=f"{user.mention} (`{user.id}`) can use the bot again."))
+
+@tree.command(name="banlist", description="[OWNER] Show all banned players")
+async def slash_banlist(interaction: discord.Interaction):
+    if interaction.user.id not in OWNER_IDS:
+        await interaction.response.send_message("❌ Owner only command!", ephemeral=True)
+        return
+    if not _BANS:
+        await interaction.response.send_message("No one is banned.", ephemeral=True)
+        return
+    lines = [f"<@{uid}> (`{uid}`) — {b.get('reason') or 'No reason given'}" for uid, b in list(_BANS.items())[:40]]
+    e = discord.Embed(title=f"🔨 Banned players ({len(_BANS)})", description="\n".join(lines), color=C_RED)
+    await interaction.response.send_message(embed=e, ephemeral=True)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# OWNER-ONLY ADMIN MANAGEMENT
+#   /additem · /removeitem · /addcard · /removeusercard · /addcoins · /removecoins
+#   /setcoins · /inventory · /clearinventory
+#
+# Everything here edits the EXISTING player save (player_data.json) through load_data /
+# get_player_copies / save_player, so it uses the same economy and collection as the rest of
+# the bot:   coins -> p["coins"]      cards -> p["cards"] (+ copies / copy_levels serials)
+#            items -> p["novice_packs"] (stackable) and p["frames"] (unique season frames)
+# Only OWNER_IDS can run these. They are slash-only, every result is ephemeral, and every
+# change is posted to ADMIN_LOG_CHANNEL_ID (config.py).
+# NOTE: /removecard already exists (it deletes a card from the whole game), so the
+#       "take a card from one player" command is called /removeusercard.
+# ══════════════════════════════════════════════════════════════════════════════
+ADMIN_SLASH_ONLY = {
+    "additem", "removeitem", "addcard", "removeusercard", "addcoins", "removecoins",
+    "setcoins", "inventory", "clearinventory",
+}
+
+async def _admin_begin(interaction: discord.Interaction, user):
+    """Owner check -> defer (ephemeral) -> validate + load the target's profile.
+    Returns (uid, player) or None when it already answered with an error."""
+    if interaction.user.id not in OWNER_IDS:
+        await interaction.response.send_message("❌ Owner only command!", ephemeral=True)
+        return None
+    await interaction.response.defer(ephemeral=True)
+    if user.bot:
+        await interaction.followup.send("❌ Bots don't have player profiles.", ephemeral=True)
+        return None
+    uid = str(user.id)
+    if uid not in load_data():
+        await interaction.followup.send(
+            f"❌ **{user.display_name}** has no profile yet — they need to run `/start` first.", ephemeral=True)
+        return None
+    p, _ = get_player_copies(uid)
+    return uid, p
+
+async def _admin_log(interaction: discord.Interaction, action: str, target, lines: list) -> bool:
+    """Post a transaction log to ADMIN_LOG_CHANNEL_ID. Returns True if it was posted."""
+    if not ADMIN_LOG_CHANNEL_ID:
+        return False
+    try:
+        ch = bot.get_channel(ADMIN_LOG_CHANNEL_ID) or await bot.fetch_channel(ADMIN_LOG_CHANNEL_ID)
+        e = discord.Embed(title=f"🛠️ Admin · {action}", description="\n".join(lines)[:4000],
+                          color=C_ORANGE, timestamp=discord.utils.utcnow())
+        e.add_field(name="Admin",  value=f"{interaction.user.mention} (`{interaction.user.id}`)", inline=True)
+        e.add_field(name="Player", value=f"{target.mention} (`{target.id}`)", inline=True)
+        await ch.send(embed=e, allowed_mentions=discord.AllowedMentions.none())
+        return True
+    except Exception as ex:
+        print(f"[admin-log] couldn't post to channel {ADMIN_LOG_CHANNEL_ID}: {type(ex).__name__}: {ex}")
+        return False
+
+def _admin_result_embed(title: str, target, lines: list, logged: bool, color=C_GREEN):
+    e = discord.Embed(title=title, description=f"**Player:** {target.mention}\n" + "\n".join(lines), color=color)
+    e.set_footer(text="📝 Logged to the admin log channel" if logged else
+                 "⚠️ Not logged — set ADMIN_LOG_CHANNEL_ID in config.py (and let the bot post there)")
+    return e
+
+async def _admin_done(interaction: discord.Interaction, title: str, action: str, target, lines: list):
+    logged = await _admin_log(interaction, action, target, lines)
+    await interaction.followup.send(embed=_admin_result_embed(title, target, lines, logged), ephemeral=True)
+
+# ── Lookups ───────────────────────────────────────────────────────────────────
+def _admin_resolve_card(text: str):
+    """'12' / '#12' / 'Isagi' -> (card_id, None) or (None, error message)."""
+    t = (text or "").strip().lstrip("#")
+    if t.isdigit():
+        cid = int(t)
+        return (cid, None) if cid in CARDS else (None, f"❌ Card ID `{cid}` doesn't exist.")
+    low = t.lower()
+    exact = [cid for cid, c in CARDS.items() if c["name"].lower() == low]
+    if len(exact) == 1:
+        return exact[0], None
+    part = [cid for cid, c in CARDS.items() if low and low in c["name"].lower()]
+    if len(part) == 1:
+        return part[0], None
+    if not part:
+        return None, f"❌ No card matches `{text}`."
+    names = ", ".join(f"{CARDS[c]['name']} (#{c})" for c in part[:8])
+    return None, f"❌ `{text}` matches several cards: {names}. Pick one from the list."
+
+def _admin_card_label(cid: int) -> str:
+    c = CARDS[cid]
+    return f"**{c['name']}** (#{cid} · OVR {c['ovr']})"
+
+def _admin_item_catalog() -> dict:
+    """Items that really exist in this bot: Free Novice Packs (stackable) and Season Frames (unique)."""
+    cat = {"novice_pack": {"label": f"{PACKS['novice']['emoji']} Free Novice Pack", "kind": "counter", "field": "novice_packs"}}
+    for r in SEASON_REWARDS.values():
+        f = r.get("frame")
+        if f:
+            cat[f] = {"label": f, "kind": "unique", "field": "frames"}
+    return cat
+
+def _admin_resolve_item(text: str):
+    cat = _admin_item_catalog()
+    t = (text or "").strip()
+    if t in cat:
+        return t, cat[t], None
+    low = t.lower()
+    hits = [k for k, v in cat.items() if low and (low in v["label"].lower() or low in k.lower())]
+    if len(hits) == 1:
+        return hits[0], cat[hits[0]], None
+    listing = ", ".join(v["label"] for v in cat.values())
+    return None, None, f"❌ Unknown item `{text}`. Available items: {listing}"
+
+def _admin_item_count(p: dict, key: str, info: dict) -> int:
+    if info["kind"] == "counter":
+        try:
+            return max(0, int(p.get(info["field"], 0) or 0))
+        except (TypeError, ValueError):
+            return 0
+    return 1 if key in (p.get("frames") or []) else 0
+
+def _admin_coins(p: dict) -> int:
+    try:
+        return int(p.get("coins", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+def _admin_clean_teams(p: dict) -> int:
+    """Empty any team slot whose card the player no longer owns. Returns how many slots were emptied."""
+    owned, n = set(p.get("cards") or []), 0
+    for t in (p.get("teams") or {}).values():
+        if isinstance(t, dict) and isinstance(t.get("slots"), dict):
+            for k, v in list(t["slots"].items()):
+                if v and v not in owned:
+                    t["slots"][k] = None
+                    n += 1
+    return n
+
+def _admin_take_copies(p: dict, cid: int, n: int) -> list:
+    """Remove n copies of a card (weakest / newest first, same order /rankup sacrifices).
+    Returns the removed [(serial, stars)]."""
+    _sync_copies(p)
+    mine = sorted((sid for sid, c in p["copies"].items() if c == cid),
+                  key=lambda s: (get_copy_level(p, s), -_serial_num(s)))
+    taken = []
+    for sid in mine[:n]:
+        taken.append((sid, get_copy_level(p, sid) - 1))
+        p["copies"].pop(sid, None)
+        (p.get("copy_levels") or {}).pop(sid, None)
+        p["cards"].remove(cid)
+    return taken
+
+# ── Autocomplete (owners only) ────────────────────────────────────────────────
+async def _admin_card_autocomplete(interaction: discord.Interaction, current: str):
+    if interaction.user.id not in OWNER_IDS:
+        return []
+    cur, out = (current or "").lower().strip(), []
+    for cid, c in sorted(CARDS.items(), key=lambda kv: (-kv[1]["ovr"], kv[0])):
+        label = f"{c['name']} · #{cid} · OVR {c['ovr']}"
+        if cur and cur not in label.lower():
+            continue
+        out.append(app_commands.Choice(name=label[:100], value=str(cid)))
+        if len(out) >= 25:
+            break
+    return out
+
+async def _admin_item_autocomplete(interaction: discord.Interaction, current: str):
+    if interaction.user.id not in OWNER_IDS:
+        return []
+    cur = (current or "").lower().strip()
+    return [app_commands.Choice(name=v["label"][:100], value=k[:100])
+            for k, v in _admin_item_catalog().items() if not cur or cur in v["label"].lower()][:25]
+
+# ─── /additem ─────────────────────────────────────────────────────────────────
+@tree.command(name="additem", description="[Owner] Give a player an item (Free Novice Pack / Season Frame)")
+@app_commands.describe(user="Player to give the item to", item="Item to give", amount="How many (frames are unique: 1)")
+async def slash_additem(interaction: discord.Interaction, user: discord.User, item: str,
+                        amount: app_commands.Range[int, 1, ADMIN_MAX_ITEMS]):
+    begin = await _admin_begin(interaction, user)
+    if not begin:
+        return
+    uid, p = begin
+    key, info, err = _admin_resolve_item(item)
+    if err:
+        await interaction.followup.send(err, ephemeral=True); return
+    before = _admin_item_count(p, key, info)
+    if info["kind"] == "unique":
+        if amount != 1:
+            await interaction.followup.send(f"❌ {info['label']} is a unique item — the amount must be `1`.", ephemeral=True); return
+        if before:
+            await interaction.followup.send(f"❌ **{user.display_name}** already owns {info['label']}.", ephemeral=True); return
+        p.setdefault("frames", []).append(key)
+    else:
+        p[info["field"]] = before + amount
+    save_player(uid, p)
+    await _admin_done(interaction, "✅ Item Added", "additem", user,
+                      [f"{info['label']} × **{amount:,}**", f"Owned: `{before:,}` → `{_admin_item_count(p, key, info):,}`"])
+
+# ─── /removeitem ──────────────────────────────────────────────────────────────
+@tree.command(name="removeitem", description="[Owner] Take an item from a player")
+@app_commands.describe(user="Player to take the item from", item="Item to remove", amount="How many (frames are unique: 1)")
+async def slash_removeitem(interaction: discord.Interaction, user: discord.User, item: str,
+                           amount: app_commands.Range[int, 1, ADMIN_MAX_ITEMS]):
+    begin = await _admin_begin(interaction, user)
+    if not begin:
+        return
+    uid, p = begin
+    key, info, err = _admin_resolve_item(item)
+    if err:
+        await interaction.followup.send(err, ephemeral=True); return
+    before = _admin_item_count(p, key, info)
+    if before <= 0:
+        await interaction.followup.send(f"❌ **{user.display_name}** doesn't own {info['label']}.", ephemeral=True); return
+    if info["kind"] == "unique":
+        if amount != 1:
+            await interaction.followup.send(f"❌ {info['label']} is a unique item — the amount must be `1`.", ephemeral=True); return
+        p["frames"] = [f for f in p["frames"] if f != key]
+    else:
+        if amount > before:
+            await interaction.followup.send(
+                f"❌ **{user.display_name}** only has **{before:,}** × {info['label']} — can't remove {amount:,}.", ephemeral=True); return
+        p[info["field"]] = before - amount
+    save_player(uid, p)
+    await _admin_done(interaction, "🗑️ Item Removed", "removeitem", user,
+                      [f"{info['label']} × **{amount:,}**", f"Owned: `{before:,}` → `{_admin_item_count(p, key, info):,}`"])
+
+# ─── /addcard ─────────────────────────────────────────────────────────────────
+@tree.command(name="addcard", description="[Owner] Give a player a card (a brand-new copy with its own Collection ID)")
+@app_commands.describe(user="Player to give the card to", card="Card name or ID", amount="Copies to give (default 1)")
+async def slash_addcard(interaction: discord.Interaction, user: discord.User, card: str,
+                        amount: app_commands.Range[int, 1, ADMIN_MAX_CARDS] = 1):
+    begin = await _admin_begin(interaction, user)
+    if not begin:
+        return
+    uid, p = begin
+    cid, err = _admin_resolve_card(card)
+    if err:
+        await interaction.followup.send(err, ephemeral=True); return
+    before = p["cards"].count(cid)
+    old_sids = set(p.get("copies", {}))
+    p["cards"].extend([cid] * amount)
+    _sync_copies(p)                                   # mint the new Collection IDs now so we can report them
+    new_sids = sorted(set(p["copies"]) - old_sids, key=_serial_num)
+    save_player(uid, p)
+    ids = ", ".join(f"`{s}`" for s in new_sids[:15]) + (" …" if len(new_sids) > 15 else "")
+    await _admin_done(interaction, "✅ Card Added", "addcard", user,
+                      [f"{_admin_card_label(cid)} × **{amount:,}**", f"Copies owned: `{before}` → `{before + amount}`",
+                       f"New Collection ID(s): {ids}"])
+
+# ─── /removeusercard ──────────────────────────────────────────────────────────
+@tree.command(name="removeusercard", description="[Owner] Take a card from a player's collection (weakest copy first)")
+@app_commands.describe(user="Player to take the card from", card="Card name or ID", amount="Copies to remove (default 1)")
+async def slash_removeusercard(interaction: discord.Interaction, user: discord.User, card: str,
+                               amount: app_commands.Range[int, 1, ADMIN_MAX_CARDS] = 1):
+    begin = await _admin_begin(interaction, user)
+    if not begin:
+        return
+    uid, p = begin
+    cid, err = _admin_resolve_card(card)
+    if err:
+        await interaction.followup.send(err, ephemeral=True); return
+    owned = p["cards"].count(cid)
+    if owned == 0:
+        await interaction.followup.send(f"❌ **{user.display_name}** doesn't own {_admin_card_label(cid)}.", ephemeral=True); return
+    if amount > owned:
+        await interaction.followup.send(
+            f"❌ **{user.display_name}** only owns **{owned}** × {_admin_card_label(cid)} — can't remove {amount}.", ephemeral=True); return
+    taken = _admin_take_copies(p, cid, amount)
+    emptied = _admin_clean_teams(p) if p["cards"].count(cid) == 0 else 0
+    save_player(uid, p)
+    ids = ", ".join(f"`{s}`" + (f" {st}⭐" if st else "") for s, st in taken[:15]) + (" …" if len(taken) > 15 else "")
+    lines = [f"{_admin_card_label(cid)} × **{amount}**", f"Copies owned: `{owned}` → `{owned - amount}`", f"Removed Collection ID(s): {ids}"]
+    if emptied:
+        lines.append(f"Emptied **{emptied}** team slot(s) that used it.")
+    await _admin_done(interaction, "🗑️ Card Removed", "removeusercard", user, lines)
+
+# ─── /addcoins · /removecoins · /setcoins ─────────────────────────────────────
+@tree.command(name="addcoins", description="[Owner] Add coins to a player's balance")
+@app_commands.describe(user="Player to pay", amount="Coins to add")
+async def slash_addcoins(interaction: discord.Interaction, user: discord.User,
+                         amount: app_commands.Range[int, 1, ADMIN_MAX_COINS]):
+    begin = await _admin_begin(interaction, user)
+    if not begin:
+        return
+    uid, p = begin
+    before = _admin_coins(p)
+    after = before + amount
+    if after > ADMIN_MAX_COINS:
+        await interaction.followup.send(
+            f"❌ That would put **{user.display_name}** over the {COIN} {ADMIN_MAX_COINS:,} balance limit "
+            f"(balance: {before:,}).", ephemeral=True); return
+    p["coins"] = after
+    save_player(uid, p)
+    await _admin_done(interaction, "✅ Coins Added", "addcoins", user,
+                      [f"Added {COIN} **{amount:,}**", f"Balance: {COIN} `{before:,}` → `{after:,}`"])
+
+@tree.command(name="removecoins", description="[Owner] Remove coins from a player's balance (never below 0)")
+@app_commands.describe(user="Player to take coins from", amount="Coins to remove")
+async def slash_removecoins(interaction: discord.Interaction, user: discord.User,
+                            amount: app_commands.Range[int, 1, ADMIN_MAX_COINS]):
+    begin = await _admin_begin(interaction, user)
+    if not begin:
+        return
+    uid, p = begin
+    before = _admin_coins(p)
+    if amount > before:
+        await interaction.followup.send(
+            f"❌ **{user.display_name}** only has {COIN} **{before:,}** — can't remove {amount:,} "
+            f"(use `/setcoins` to set an exact balance).", ephemeral=True); return
+    p["coins"] = before - amount
+    save_player(uid, p)
+    await _admin_done(interaction, "🗑️ Coins Removed", "removecoins", user,
+                      [f"Removed {COIN} **{amount:,}**", f"Balance: {COIN} `{before:,}` → `{before - amount:,}`"])
+
+@tree.command(name="setcoins", description="[Owner] Set a player's coin balance to an exact amount")
+@app_commands.describe(user="Player to change", amount="New balance (0 or more)")
+async def slash_setcoins(interaction: discord.Interaction, user: discord.User,
+                         amount: app_commands.Range[int, 0, ADMIN_MAX_COINS]):
+    begin = await _admin_begin(interaction, user)
+    if not begin:
+        return
+    uid, p = begin
+    before = _admin_coins(p)
+    p["coins"] = amount
+    save_player(uid, p)
+    await _admin_done(interaction, "✏️ Coins Set", "setcoins", user,
+                      [f"Balance: {COIN} `{before:,}` → `{amount:,}`"])
+
+# ─── /inventory ───────────────────────────────────────────────────────────────
+def _admin_inventory_embed(user, p: dict):
+    rows = [(sid, cid) for sid, cid in (p.get("copies") or {}).items() if cid in CARDS]
+    rows.sort(key=lambda r: (-get_copy_ovr(p, r[0], r[1]), _serial_num(r[0])))
+    uniq = len({cid for _, cid in rows})
+    packs = _admin_item_count(p, "novice_pack", _admin_item_catalog()["novice_pack"])
+    frames = p.get("frames") or []
+    listed = [l for l in load_market().values() if str(l.get("seller_id")) == str(user.id)]
+    e = discord.Embed(title=f"📦 Inventory — {user.display_name}", color=C_BLUE)
+    e.description = (
+        f"{COIN} **Coins:** `{_admin_coins(p):,}`\n"
+        f"{PACKS['novice']['emoji']} **Free Novice Packs:** `{packs:,}`\n"
+        f"🖼️ **Frames:** {', '.join(frames) if frames else '`none`'}\n"
+        f"{CARDS_EMOJI} **Cards:** `{len(rows)}` copies · `{uniq}` unique\n"
+        f"🛒 **On the market (escrow):** `{len(listed)}`"
+    )
+    lines = []
+    for sid, cid in rows[:30]:
+        c, st = CARDS[cid], get_copy_level(p, sid) - 1
+        lines.append(f"`ID {sid}` **{c['name']}** · `{pos_label(c)}` · OVR {get_copy_ovr(p, sid, cid)}" + (f" · {st}⭐" if st else ""))
+    if len(rows) > 30:
+        lines.append(f"*…and {len(rows) - 30} more*")
+    if lines:
+        _chunk_fields(e, "Cards (highest OVR first)", lines)
+    e.set_footer(text=f"User ID {user.id}")
+    return e
+
+@tree.command(name="inventory", description="[Owner] View a player's coins, items and cards")
+@app_commands.describe(user="Player to inspect")
+async def slash_inventory(interaction: discord.Interaction, user: discord.User):
+    begin = await _admin_begin(interaction, user)
+    if not begin:
+        return
+    uid, p = begin
+    await interaction.followup.send(embed=_admin_inventory_embed(user, p), ephemeral=True)
+
+# ─── /clearinventory (with confirmation) ──────────────────────────────────────
+def _admin_inv_snapshot(p: dict) -> tuple:
+    cat = _admin_item_catalog()
+    return (len(p.get("cards") or []), _admin_item_count(p, "novice_pack", cat["novice_pack"]), len(p.get("frames") or []))
+
+def _admin_wipe_inventory(p: dict) -> int:
+    """Remove every card, Free Novice Pack and frame (coins are NOT touched). Returns emptied team slots."""
+    p["cards"] = []
+    p["copies"] = {}
+    p["copy_levels"] = {}
+    p["card_levels"] = {}
+    p["novice_packs"] = 0
+    p["frames"] = []
+    return _admin_clean_teams(p)
+
+class _AdminClearView(discord.ui.View):
+    def __init__(self, origin: discord.Interaction, user, snapshot: tuple):
+        super().__init__(timeout=60)
+        self.origin, self.user, self.snapshot = origin, user, snapshot
+        self.done = False
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.origin.user.id or interaction.user.id not in OWNER_IDS:
+            await interaction.response.send_message("❌ Owner only command!", ephemeral=True)
+            return False
+        return True
+
+    async def on_timeout(self):
+        if self.done:
+            return
+        try:
+            await self.origin.edit_original_response(embed=_session_expired_embed(), view=None)
+        except Exception:
+            pass
+
+    @discord.ui.button(label="Confirm clear", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        uid = str(self.user.id)
+        if uid not in load_data():
+            self.done = True; self.stop()
+            await interaction.edit_original_response(embed=discord.Embed(title="Player not found", color=C_RED), view=None)
+            return
+        p, _ = get_player_copies(uid)                      # fresh state; no awaits until saved
+        if _admin_inv_snapshot(p) != self.snapshot:
+            self.done = True; self.stop()
+            await interaction.edit_original_response(
+                embed=discord.Embed(title="Inventory changed", color=C_RED,
+                                    description="Their inventory changed since the preview. Run `/clearinventory` again."),
+                view=None)
+            return
+        cards, packs, frames = self.snapshot
+        emptied = _admin_wipe_inventory(p)
+        save_player(uid, p)
+        self.done = True; self.stop()
+        lines = [f"Cleared **{cards}** card(s), **{packs:,}** Free Novice Pack(s), **{frames}** frame(s).",
+                 f"Coins untouched: {COIN} `{_admin_coins(p):,}`"]
+        if emptied:
+            lines.append(f"Emptied **{emptied}** team slot(s).")
+        logged = await _admin_log(self.origin, "clearinventory", self.user, lines)
+        await interaction.edit_original_response(
+            embed=_admin_result_embed("🧹 Inventory Cleared", self.user, lines, logged), view=None)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.done = True; self.stop()
+        await interaction.response.edit_message(
+            embed=discord.Embed(title="Cancelled", description="Nothing was cleared.", color=C_GRAY), view=None)
+
+@tree.command(name="clearinventory", description="[Owner] Wipe a player's cards, items and frames (asks for confirmation)")
+@app_commands.describe(user="Player whose inventory will be cleared")
+async def slash_clearinventory(interaction: discord.Interaction, user: discord.User):
+    begin = await _admin_begin(interaction, user)
+    if not begin:
+        return
+    uid, p = begin
+    snap = _admin_inv_snapshot(p)
+    if not any(snap):
+        await interaction.followup.send(f"ℹ️ **{user.display_name}** has nothing to clear (no cards, packs or frames).", ephemeral=True)
+        return
+    listed = sum(1 for l in load_market().values() if str(l.get("seller_id")) == uid)
+    e = discord.Embed(
+        title="⚠️ Clear inventory?",
+        description=(f"This will permanently remove from **{user.display_name}** (`{user.id}`):\n"
+                     f"• **{snap[0]}** card(s) (and their team slots)\n"
+                     f"• **{snap[1]:,}** Free Novice Pack(s)\n"
+                     f"• **{snap[2]}** frame(s)\n\n"
+                     f"Coins are **not** touched ({COIN} `{_admin_coins(p):,}`)."
+                     + (f"\n{listed} market listing(s) are not touched." if listed else "")),
+        color=C_RED)
+    e.set_footer(text="Confirm within 60 seconds · this cannot be undone")
+    await interaction.followup.send(embed=e, view=_AdminClearView(interaction, user, snap), ephemeral=True)
+
+slash_additem.autocomplete("item")(_admin_item_autocomplete)
+slash_removeitem.autocomplete("item")(_admin_item_autocomplete)
+slash_addcard.autocomplete("card")(_admin_card_autocomplete)
+slash_removeusercard.autocomplete("card")(_admin_card_autocomplete)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PREFIX COMMANDS  —  "b <command> [args]"   (e.g.  b cd · b d · b dc)
+# Reuses the exact same handlers as the slash commands via a small adapter.
+# ══════════════════════════════════════════════════════════════════════════════
+import re as _re
+import inspect as _inspect
+import traceback as _traceback
+
+PREFIX_RE = _re.compile(r"^\s*b\s+(\S+)(?:\s+(.*))?$", _re.IGNORECASE | _re.DOTALL)
+
+# alias -> real command name.  Every real command name also works by itself.
+PREFIX_ALIASES = {
+    "cd": "cooldowns", "cooldown": "cooldowns", "cds": "cooldowns",
+    "d": "daily",
+    "dc": "dailycard", "hourly": "claim", "wc": "weeklyclaim",
+    "w": "weeklyclaim", "weekly": "weeklyclaim",
+    "m": "monthlyclaim", "monthly": "monthlyclaim",
+    "bal": "balance", "wallet": "balance", "coins": "balance", "money": "balance",
+    "ci": "cardinfo", "card": "cardinfo", "info": "cardinfo",
+    "ac": "allcards",
+    "cardlist": "catalog", "cat": "catalog", "catalogo": "catalog",
+    "lb": "leaderboard", "top": "leaderboard",
+    "h": "help", "commands": "help",
+    "pack": "packs",
+    "bp": "buypack", "open": "packs", "openpack": "packs", "packinfo": "packinfo",
+    "mk": "market", "shop": "market",
+    "sell": "list",
+    "mb": "marketbuy", "buy": "marketbuy",
+    "unlist": "delist",
+    "ml": "mylistings", "listings": "mylistings",
+    "tr": "trade",
+    "mt": "mytrades", "trades": "mytrades",
+    "accept": "accepttrade", "acc": "accepttrade",
+    "ct": "canceltrade", "canceltr": "canceltrade",
+    "rd": "redeem", "code": "redeem",
+    "lu": "rankup", "upgrade": "rankup", "levelup": "rankup", "ru": "rankup", "star": "rankup",
+    "cl": "cardrank", "lvl": "cardrank", "cardlevel": "cardrank",
+    "at": "autoteam", "auto": "autoteam",
+    "rt": "renameteam", "teamname": "renameteam", "rteam": "renameteam",
+    "battle": "friendly", "fight": "friendly", "fr": "friendly", "friend": "friendly",
+    "ms": "multi-sell", "multisell": "multi-sell", "ta": "teamadd", "trm": "teamremove",
+    "ga": "arena", "global": "arena", "globalarena": "arena",
+    "sr": "seasonrewards", "season": "seasonrewards",
+    "rc": "removecard", "delcard": "removecard",
+    "ps": "playstyle", "style": "playstyle", "styles": "playstyle", "playstyles": "playstyle",
+    "t": "teams", "c": "cards", "inv": "collection", "bag": "collection", "inventory": "collection", "col": "collection", "ctm": "createteam", "ss": "setslot", "dt": "deleteteam",
+}
+_LOWERCASE_PARAMS = {"pack", "sort_by", "category", "position"}
+
+class _PrefixResponse:
+    def __init__(self, msg):
+        self._msg  = msg
+        self._done = False
+    def is_done(self):
+        return self._done
+    async def defer(self, **kwargs):
+        self._done = True
+    async def send_message(self, content=None, **kwargs):
+        self._done = True
+        return await _prefix_send(self._msg, content, **kwargs)
+
+class _PrefixFollowup:
+    def __init__(self, msg):
+        self._msg = msg
+    async def send(self, content=None, **kwargs):
+        return await _prefix_send(self._msg, content, **kwargs)
+
+async def _prefix_send(msg, content=None, **kwargs):
+    # "ephemeral" doesn't exist for normal messages — just send it normally
+    allowed = {k: v for k, v in kwargs.items()
+               if k in ("embed", "embeds", "file", "files", "allowed_mentions", "view") and v is not None}
+    try:
+        return await msg.reply(content, mention_author=False, **allowed)
+    except discord.HTTPException:
+        return await msg.channel.send(content, **allowed)
+
+class _PrefixInteraction:
+    """Minimal stand-in for discord.Interaction so slash handlers run on plain messages."""
+    def __init__(self, msg):
+        self.message  = msg
+        self.user     = msg.author
+        self.guild    = msg.guild
+        self.channel  = msg.channel
+        self.client   = bot
+        self.response = _PrefixResponse(msg)
+        self.followup = _PrefixFollowup(msg)
+
+async def _prefix_resolve_member(msg, token):
+    guild = msg.guild or bot.get_guild(GUILD_ID)      # in DMs, look people up in the main server
+    m = _re.fullmatch(r"<@!?(\d+)>|(\d{15,25})", token)
+    if m:
+        uid = int(m.group(1) or m.group(2))
+        member = guild.get_member(uid) if guild else None
+        if member is None and guild:
+            try:
+                member = await guild.fetch_member(uid)
+            except discord.HTTPException:
+                member = None
+        if member is None:
+            try:
+                member = await bot.fetch_user(uid)
+            except discord.HTTPException:
+                member = None
+        return member
+    name = token.lstrip("@").lower()
+    for mem in (guild.members if guild else []):
+        if name in (mem.name.lower(), mem.display_name.lower()):
+            return mem
+    return None
+
+def _prefix_usage(cmd_name, params):
+    parts = []
+    for p in params:
+        parts.append(f"[{p.name}]" if p.default is not _inspect.Parameter.empty else f"<{p.name}>")
+    return f"Usage: `b {cmd_name} {' '.join(parts)}`".strip()
+
+async def _run_prefix_command(message, cmd_word, arg_text):
+    name = PREFIX_ALIASES.get(cmd_word, cmd_word)
+    cmd  = tree.get_command(name)
+    if cmd is None:
+        return   # not a command — stay silent so normal chat starting with "b" isn't spammed
+    if name in ADMIN_SLASH_ONLY:      # owner admin tools: slash only, so results stay ephemeral
+        if message.author.id in OWNER_IDS:
+            await _prefix_send(message, "🔒 Admin commands only work as slash commands (their results are private).")
+        return
+    if _is_banned(message.author.id):
+        await _prefix_send(message, _ban_text(message.author.id))
+        return
+
+    callback = cmd.callback
+    params   = list(_inspect.signature(callback).parameters.values())[1:]   # skip `interaction`
+
+    tokens = [a or b for a, b in _re.findall(r'"([^"]*)"|(\S+)', arg_text or "")]
+
+    # key=value tokens (e.g.  image=https://...  ovr=95)
+    named, positional = {}, []
+    param_names = {p.name for p in params}
+    for tok in tokens:
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            if k.lower() in param_names:
+                named[k.lower()] = v
+                continue
+        positional.append(tok)
+
+    kwargs = {}
+    pos = list(positional)
+    for i, p in enumerate(params):
+        ann = p.annotation
+        ann_name = getattr(ann, "__name__", str(ann))
+        is_last = (i == len(params) - 1)
+
+        if p.name in named:
+            raw = named[p.name]
+        elif pos:
+            raw = pos.pop(0)
+            # last text parameter swallows the rest (e.g. a team name with spaces)
+            if is_last and ann_name in ("str", "<class 'str'>") and pos:
+                raw = " ".join([raw] + pos)
+                pos = []
+        else:
+            if p.default is _inspect.Parameter.empty:
+                await _prefix_send(message, _prefix_usage(name, params))
+                return
+            continue
+
+        try:
+            if ann is int or ann_name == "int":
+                _m = _re.fullmatch(r"(?i)BLT-?0*(\d+)", raw)
+                if _m:                                   # BLT-053 -> the card ID of that copy
+                    _sid = _fmt_serial(int(_m.group(1)))
+                    _cid = next((pl["copies"][_sid] for pl in load_data().values()
+                                 if isinstance(pl, dict) and _sid in (pl.get("copies") or {})), None)
+                    if _cid is None:
+                        await _prefix_send(message, f"❌ No card with serial `{_sid}`.")
+                        return
+                    kwargs[p.name] = _cid
+                else:
+                    kwargs[p.name] = int(raw)
+            elif ann is bool or ann_name == "bool":
+                kwargs[p.name] = raw.lower() in ("true", "yes", "y", "1", "on")
+            elif ann_name in ("Member", "User"):
+                member = await _prefix_resolve_member(message, raw)
+                if member is None:
+                    await _prefix_send(message, f"❌ Couldn't find a member matching `{raw}`. Mention them, e.g. `b {name} @user`.")
+                    return
+                kwargs[p.name] = member
+            else:
+                val = raw.lower() if p.name in _LOWERCASE_PARAMS else raw
+                if p.name == "formation":
+                    for key in FORMATIONS:
+                        if key.lower() == raw.lower() or key.lower().startswith(raw.lower()):
+                            val = key
+                            break
+                kwargs[p.name] = val
+        except ValueError:
+            await _prefix_send(message, f"❌ `{p.name}` must be a number, got `{raw}`.\n{_prefix_usage(name, params)}")
+            return
+
+    try:
+        await callback(_PrefixInteraction(message), **kwargs)
+    except Exception as e:
+        _traceback.print_exc()
+        await _prefix_send(message, f"❌ Something went wrong running `b {name}`: `{type(e).__name__}`")
+
+# ── Quiet "!something" noise: the bot has no "!" commands, so unknown ones are ignored ──
+@bot.event
+async def on_command_error(ctx, error):
+    if isinstance(error, commands.CommandNotFound):
+        return
+    import traceback
+    traceback.print_exception(type(error), error, error.__traceback__)
+
+# ── On Message — "b <cmd>" prefix commands + ping triggers help ────────────────
+@bot.event
+async def on_message(message: discord.Message):
+    if message.author.bot:
+        return
+
+    # Prefix commands:  b cd · b d · b dc · b cardinfo 21 ...
+    if message.guild is None or message.guild.id == GUILD_ID:     # DMs + the main server
+        m = PREFIX_RE.match(message.content or "")
+        if m:
+            cmd_word = (m.group(1) or "help").lower()
+            await _run_prefix_command(message, cmd_word, m.group(2))
+            return
+
+    # Replying to one of the bot's messages auto-pings it — don't treat that as a help request
+    if bot.user in message.mentions and message.reference is None:
+        embed = discord.Embed(
+            title="⚽  Blue Lock TCG",
+            description=(
+                "*The ultimate Blue Lock card trading game.*\n"
+                "*Build your squad. Climb the arena. Become the best striker.*\n"
+                ""
+            ),
+            color=C_BLUE
+        )
+        embed.add_field(
+            name=f"{CARDS_EMOJI}  Cards",
+            value=(
+                "` /pull `  Draw a random card\n"
+                "` /cards `  View your collection\n"
+                "` /cardinfo `  View a card's details\n"
+                "` /allcards `  Browse all cards\n"
+                "` /rankup `  Star up a card with 1 duplicate (max 5★)"
+            ),
+            inline=False
+        )
+        embed.add_field(
+            name="👥  Teams",
+            value=(
+                "` /teams `  View your teams on a pitch\n"
+                "` /createteam `  Create a new team\n"
+                "` /autoteam `  Auto-build your strongest squad"
+            ),
+            inline=False
+        )
+        embed.add_field(
+            name="🏟️  Arena",
+            value=(
+                "` /arena `  Ranked match vs a random player / AI\n"
+                "` /friendly `  Friendly match vs a player (no ELO)\n"
+                "` /stats `  View your rank & record\n"
+                "` /leaderboard `  Top players\n"
+                "` /seasonrewards `  Season end prizes"
+            ),
+            inline=False
+        )
+        embed.add_field(
+            name="💰  Economy",
+            value=(
+                "` /balance `  Check your coins\n"
+                "` /cooldowns `  See all cooldowns  ·  `b cd`\n"
+                "` /daily `  Claim daily coins\n"
+                "` /dailycard `  Daily card reward\n"
+                "` /weeklyclaim `  Weekly bonus\n"
+                "` /monthlyclaim `  Monthly bonus\n"
+                "` /redeem `  Redeem a reward code"
+            ),
+            inline=False
+        )
+        embed.add_field(
+            name="🏪  Market & Packs",
+            value=(
+                "` /market `  Browse listings\n"
+                "` /list `  List a card for sale\n"
+                "` /marketbuy `  Buy a listed card\n"
+                "` /delist `  Cancel your listing\n"
+                "` /mylistings `  Your active listings\n"
+                "` /packs `  View card packs\n"
+                "` /buypack `  Open a pack"
+            ),
+            inline=False
+        )
+        embed.add_field(
+            name="🔄  Trading",
+            value=(
+                "` /trade `  Send a trade offer\n"
+                "` /mytrades `  View incoming offers\n"
+                "` /accepttrade `  Accept a trade\n"
+                "` /canceltrade `  Cancel a trade"
+            ),
+            inline=False
+        )
+        embed.set_footer(text="Blue Lock TCG  ·  Use / or the b prefix (b cd, b d, b dc)  ·  Ping me anytime for this menu!")
+        await message.reply(embed=embed, mention_author=False)
+    await bot.process_commands(message)
+# ── Run ────────────────────────────────────────────────────────────────────────
+if __name__ == "__main__":
+    if BOT_TOKEN == "PASTE_YOUR_BOT_TOKEN_HERE":
+        print("❌ Open config.py and paste your bot token into BOT_TOKEN!")
+    elif GUILD_ID == 123456789012345678:
+        print("❌ Open config.py and paste your server ID into GUILD_ID!")
+    elif all(uid in [111111111111111111, 222222222222222222] for uid in OWNER_IDS):
+        print("❌ Open config.py and paste your Discord user IDs into OWNER_IDS!")
+    else:
+        bot.run(BOT_TOKEN)
